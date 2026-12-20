@@ -77,7 +77,23 @@ class Source(SQLModel, table=True):
     id: int | None = Field(primary_key=True, default=None)
     name: str
     type: str
-    description: str | None
+    description: str | None = None
+
+
+class SourceCreate(SQLModel):
+    """Request body for creating a source (the server assigns the id)."""
+
+    name: str
+    type: str
+    description: str | None = None
+
+
+class SourceUpdate(SQLModel):
+    """Request body for a partial source update: every field is optional."""
+
+    name: str | None = None
+    type: str | None = None
+    description: str | None = None
 
 
 class Alert(SQLModel, table=True):

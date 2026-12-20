@@ -1,10 +1,19 @@
 from contextlib import asynccontextmanager
 from typing import cast
 
+import lark
 from fastapi import Depends, FastAPI, HTTPException
 from sqlmodel import Session, select
 
-from mini_siem.models import Event, Source, create_database, engine
+from mini_siem.models import (
+    Event,
+    Source,
+    SourceCreate,
+    SourceUpdate,
+    create_database,
+    engine,
+)
+from mini_siem.parser import QueryError, generate_event_sql_query, parser
 
 
 @asynccontextmanager
@@ -22,17 +31,19 @@ def get_session():
 
 
 @app.post(
-    "/sources/",
+    "/sources",
     tags=["source"],
     summary="Add a new source",
-    response_description="Source added successfully",
-    response_model=str,
+    response_description="The created source",
+    response_model=Source,
+    status_code=201,
 )
-async def add_source(source: Source, session: Session = Depends(get_session)):
-    db_source = Event.model_validate(source)
+def add_source(source: SourceCreate, session: Session = Depends(get_session)):
+    db_source = Source.model_validate(source)
     session.add(db_source)
     session.commit()
-    return {"message": "Source added successfully"}
+    session.refresh(db_source)
+    return db_source
 
 
 @app.get(
@@ -68,14 +79,14 @@ def get_source(source_id: int, session: Session = Depends(get_session)):
     response_description="Updated source",
     response_model=Source,
 )
-async def update_source(
+def update_source(
     source_id: int,
-    source: Source,
+    source: SourceUpdate,
     session: Session = Depends(get_session),
 ):
     db_source = session.get(Source, source_id)
     if db_source is None:
-        return {"error": "Log source not found"}
+        raise HTTPException(status_code=404, detail="Source not found")
     source_data = source.model_dump(exclude_unset=True)
     db_source.sqlmodel_update(source_data)
     session.add(db_source)
@@ -85,13 +96,14 @@ async def update_source(
 
 
 @app.post(
-    "/events/",
+    "/events",
     tags=["event"],
     summary="Add a new event or a list of events",
-    response_description="Event added successfully",
-    response_model=str,
+    response_description="Number of events stored",
+    response_model=dict[str, int],
+    status_code=201,
 )
-async def add_event(
+def add_event(
     events: Event | list[Event],
     session: Session = Depends(get_session),
 ):
@@ -101,17 +113,17 @@ async def add_event(
         db_event = Event.model_validate(event)
         session.add(db_event)
     session.commit()
-    return {"message": "Event added successfully"}
+    return {"created": len(events)}
 
 
 @app.get(
-    "/events/",
+    "/events",
     tags=["event"],
     summary="Get all events",
     response_description="List of events",
     response_model=list[Event],
 )
-async def get_events(session: Session = Depends(get_session)):
+def get_events(session: Session = Depends(get_session)):
     events = session.exec(select(Event)).all()
     return events
 
@@ -121,20 +133,23 @@ async def get_events(session: Session = Depends(get_session)):
     tags=["event"],
     summary="Search events by query",
     response_description="List of matching events",
-    response_model=list[Event] | None,
+    response_model=list[Event],
+    responses={400: {"description": "The query is invalid"}},
 )
 def search_events(
     query: str,
     session: Session = Depends(get_session),
 ):
-    from parser import generate_event_sql_query, parser
-
-    tree = parser.parse(query)
-    sql_query = generate_event_sql_query(tree)
-    if sql_query is None:
-        raise HTTPException(status_code=404, detail="Item not found")
-    result = session.exec(sql_query).all()
-    return result
+    try:
+        sql_query = generate_event_sql_query(parser.parse(query))
+    except lark.exceptions.UnexpectedInput as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid query at column {exc.column}: {query!r}",
+        ) from exc
+    except QueryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return session.exec(sql_query).all()
 
 
 @app.get(

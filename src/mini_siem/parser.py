@@ -37,6 +37,7 @@ Variables:
 """
 
 import operator
+from datetime import datetime, timezone
 from typing import cast
 
 import lark
@@ -75,6 +76,10 @@ query_grammar = r"""
 """
 
 parser = lark.Lark(query_grammar, start="start", keep_all_tokens=True)
+
+
+class QueryError(ValueError):
+    """A query that parsed but cannot be turned into SQL (bad value or type)."""
 
 # `in` needs a real Python list and SQLAlchemy's own .in_(), not a
 # scalar operator -- kept separate from _SCALAR_OPS below rather than
@@ -205,6 +210,51 @@ def _parse_value(value_node: lark.Tree):
     return token.value  # VARIABLE -- bare identifier, left as-is
 
 
+def _json_typed(column, value):
+    """Extracts a JSON element as a SQL scalar matching the comparison value.
+
+    A raw JSON element (``data['x']``) compiles to ``JSON_QUOTE(JSON_EXTRACT(...))``
+    on SQLite, i.e. JSON *text*. Comparing that against a plain literal is
+    wrong in two ways: ``= "10.0.0.5"`` never matches (the left side is
+    ``'"10.0.0.5"'``), and ``> 100`` always matches (SQLite orders any text
+    above any number). Casting via as_string/as_integer/as_float yields the
+    bare JSON value so comparisons behave as written.
+
+    Args:
+        column: a JSON element expression (``Event.data[path]``)
+        value: the Python value it is compared with (or a list, for ``in``)
+
+    Returns:
+        the typed SQL expression
+    """
+    items = value if isinstance(value, list) else [value]
+    if items and all(isinstance(v, int) and not isinstance(v, bool) for v in items):
+        return column.as_integer()
+    if items and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in items):
+        return column.as_float()
+    if items and all(isinstance(v, str) for v in items):
+        return column.as_string()
+    raise QueryError("Cannot mix numbers and strings in one comparison: %r" % (value,))
+
+
+def _timestamp_value(value):
+    """Converts a query value for the ``timestamp`` column into a datetime.
+
+    Accepts ISO-8601 strings ("2024-01-01", "2024-01-01T12:00:00") and
+    Unix epoch seconds. Without this, SQLite compares its stored timestamp
+    text against the raw literal, and any number compares as smaller than
+    any text, so ``timestamp > 1643723400`` matched nothing.
+    """
+    if isinstance(value, list):
+        return [_timestamp_value(v) for v in value]
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, tz=timezone.utc).replace(tzinfo=None)
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise QueryError("Invalid timestamp %r; use ISO-8601 or epoch seconds" % value) from exc
+
+
 def _handle_filter(filter: lark.Tree) -> ColumnElement[bool]:
     """Handles a filter node in the parsed query tree.
 
@@ -219,25 +269,37 @@ def _handle_filter(filter: lark.Tree) -> ColumnElement[bool]:
     cmp: str = cast(lark.Token, filter.children[1].children[0]).value
     value = _parse_value(filter.children[2])
 
+    if cmp in _SPECIAL_OPS and not isinstance(value, list):
+        raise QueryError("`in` requires a list value, e.g. field in [1, 2, 3]")
+    if cmp not in _SPECIAL_OPS and isinstance(value, list):
+        raise QueryError("A list value is only allowed with `in`")
+
     if attr_or_nested_attr.data == "attr":
         attr_name = cast(lark.Token, attr_or_nested_attr.children[0]).value
         column = getattr(Event, attr_name)
+        if attr_name == "timestamp":
+            value = _timestamp_value(value)
     elif attr_or_nested_attr.data == "nested_attr":
-        nested_attr_path = []
-        for part in attr_or_nested_attr.children[1:]:
-            if isinstance(part, lark.Tree):
-                nested_attr_path.append(cast(lark.Token, part.children[0]).value)
-            elif part.type == "KEY":
-                nested_attr_path.append(part.value)
-        column = Event.data
-        for path in nested_attr_path:
-            column = column[path]
+        # children: ["data" token, "." token, key tree, "." token, key tree, ...]
+        nested_attr_path = [
+            cast(lark.Token, part.children[0]).value
+            for part in attr_or_nested_attr.children
+            if isinstance(part, lark.Tree) and part.data == "key"
+        ]
+        if not nested_attr_path:
+            raise QueryError("Query a field inside data, e.g. data.src_ip")
+        path = nested_attr_path[0] if len(nested_attr_path) == 1 else tuple(nested_attr_path)
+        element = Event.data[path]
+        if cmp in ("~", "!~"):
+            if not isinstance(value, str):
+                raise QueryError("`%s` needs a string value" % cmp)
+            column = element.as_string()
+        else:
+            column = _json_typed(element, value)
     else:
         raise ValueError("Unexpected filter target: %s" % attr_or_nested_attr.data)
 
     if cmp in _SPECIAL_OPS:
-        if not isinstance(value, list):
-            raise ValueError("`in` requires a list value, e.g. field in [1, 2, 3]")
         return column.in_(value)
 
     return _SCALAR_OPS[cmp](column, value)
