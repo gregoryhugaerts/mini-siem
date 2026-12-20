@@ -13,6 +13,7 @@ dependencies = [
 
 [project.scripts]
 mini-siem = "mini_siem:main"
+mini-siem-users = "mini_siem.users:main"
 
 [build-system]
 requires = ["hatchling"]

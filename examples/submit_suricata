@@ -1,6 +1,7 @@
 import json
+import os
 from pathlib import Path
-from datetime import datetime
+
 import requests
 
 current_directory = Path(__file__).parent.resolve()
@@ -18,6 +19,6 @@ for alert in alerts:
     }
     events.append(event)
 
-sources = requests.get("http://localhost:8000/sources").json()
-response = requests.post("http://localhost:8000/events", json=events)
+headers = {"X-API-Key": os.environ["MINI_SIEM_API_KEY"]}
+response = requests.post("http://localhost:8000/events", json=events, headers=headers, timeout=30)
 print(response.json())

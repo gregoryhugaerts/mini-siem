@@ -3,7 +3,8 @@
 Usage:
     python examples/seed_demo.py [API_URL]
 
-API_URL defaults to $MINI_SIEM_API_URL or http://localhost:8000. The data is
+API_URL defaults to $MINI_SIEM_API_URL or http://localhost:8000. The API key
+is read from $MINI_SIEM_API_KEY and must match the backend's. The data is
 generated from a fixed random seed, covering the last 7 days, and includes a
 few scenarios worth searching for:
 
@@ -22,6 +23,11 @@ import requests
 API_URL = (
     sys.argv[1] if len(sys.argv) > 1 else os.environ.get("MINI_SIEM_API_URL", "http://localhost:8000")
 ).rstrip("/")
+
+API_KEY = os.environ.get("MINI_SIEM_API_KEY")
+if not API_KEY:
+    sys.exit("Set MINI_SIEM_API_KEY to the backend's API key.")
+HEADERS = {"X-API-Key": API_KEY}
 
 rng = random.Random(42)
 now = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
@@ -45,6 +51,7 @@ def create_source(name: str, type_: str, description: str) -> int:
     resp = requests.post(
         f"{API_URL}/sources",
         json={"name": name, "type": type_, "description": description},
+        headers=HEADERS,
         timeout=10,
     )
     resp.raise_for_status()
@@ -140,7 +147,7 @@ def main():
         })
 
     events.sort(key=lambda e: e["timestamp"])
-    resp = requests.post(f"{API_URL}/events", json=events, timeout=30)
+    resp = requests.post(f"{API_URL}/events", json=events, headers=HEADERS, timeout=30)
     resp.raise_for_status()
     print(f"Created 3 sources and {resp.json()['created']} events at {API_URL}")
 

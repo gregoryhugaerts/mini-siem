@@ -12,7 +12,7 @@ It includes the following components:
 The database schema is defined using SQLModel, and the `create_database` function creates all tables in the database based on the SQLModel metadata.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 
 from sqlalchemy import JSON, TIMESTAMP, Column
@@ -153,6 +153,69 @@ class Rule(SQLModel, table=True):
     condition: str
     action: list[Action] = Field(sa_column=Column(JSON))
     enabled: bool
+
+
+class User(SQLModel, table=True):
+    """A person who can log in to Mini SIEM.
+
+    Attributes:
+    id (int | None): Unique identifier for the user (primary key).
+    username (str): Unique login name.
+    password_hash (str): scrypt hash from mini_siem.security.hash_password.
+    is_active (bool): Inactive users can't log in.
+    created_at (datetime): When the account was created (UTC).
+
+    """
+
+    id: int | None = Field(primary_key=True, default=None)
+    username: str = Field(unique=True, index=True)
+    password_hash: str
+    is_active: bool = True
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class UserPublic(SQLModel):
+    """A user as returned by the API: never includes the password hash."""
+
+    id: int
+    username: str
+
+
+class LoginRequest(SQLModel):
+    """Request body for logging in."""
+
+    username: str
+    password: str
+
+
+class AuthToken(SQLModel, table=True):
+    """A login session: the bearer token a user's client sends with requests.
+
+    Only a SHA-256 hash of the token is stored, so a copy of the database
+    can't be used to act as a logged-in user.
+
+    Attributes:
+    id (int | None): Unique identifier (primary key).
+    user_id (int): The user this token logs in as.
+    token_hash (str): Hex SHA-256 of the token.
+    created_at (datetime): When the token was issued (UTC).
+    expires_at (datetime): After this, the token is refused (UTC).
+
+    """
+
+    id: int | None = Field(primary_key=True, default=None)
+    user_id: int = Field(foreign_key="user.id", index=True)
+    token_hash: str = Field(unique=True, index=True)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    expires_at: datetime
+
+
+class LoginResponse(SQLModel):
+    """A successful login: send ``token`` as ``Authorization: Bearer <token>``."""
+
+    user: UserPublic
+    token: str
+    expires_at: datetime
 
 
 def create_database():

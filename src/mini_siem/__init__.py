@@ -6,6 +6,9 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from sqlmodel import Session, func, select
 from sqlmodel.sql._expression_select_cls import SelectOfScalar
 
+from mini_siem import auth
+from mini_siem.auth import current_user
+from mini_siem.db import get_session
 from mini_siem.models import (
     Event,
     EventPage,
@@ -13,9 +16,9 @@ from mini_siem.models import (
     SourceCreate,
     SourceUpdate,
     create_database,
-    engine,
 )
 from mini_siem.parser import QueryError, generate_event_sql_query, parser
+from mini_siem.security import require_api_key
 
 
 @asynccontextmanager
@@ -24,12 +27,14 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(lifespan=lifespan)
+# Every endpoint needs the X-API-Key header (see mini_siem.security). Those
+# that show or change data also need a logged-in user (see mini_siem.auth);
+# ingestion (POST /sources, POST /events) works with the API key alone, so
+# collectors and scripts can send events.
+app = FastAPI(lifespan=lifespan, dependencies=[Depends(require_api_key)])
+app.include_router(auth.router)
 
-
-def get_session():
-    with Session(engine) as session:
-        yield session
+USER_REQUIRED = [Depends(current_user)]
 
 
 @app.post(
@@ -50,6 +55,7 @@ def add_source(source: SourceCreate, session: Session = Depends(get_session)):
 
 @app.get(
     "/sources",
+    dependencies=USER_REQUIRED,
     tags=["source"],
     summary="Get all sources",
     response_description="List of sources",
@@ -62,6 +68,7 @@ def get_sources(session: Session = Depends(get_session)):
 
 @app.get(
     "/sources/{source_id}",
+    dependencies=USER_REQUIRED,
     tags=["source"],
     summary="Get a source by ID",
     response_description="Source details",
@@ -76,6 +83,7 @@ def get_source(source_id: int, session: Session = Depends(get_session)):
 
 @app.patch(
     "/sources/{source_id}",
+    dependencies=USER_REQUIRED,
     tags=["source"],
     summary="Update a source",
     response_description="Updated source",
@@ -143,6 +151,7 @@ def _paginate(
 
 @app.get(
     "/events",
+    dependencies=USER_REQUIRED,
     tags=["event"],
     summary="List events, newest first",
     response_description="One page of events",
@@ -158,6 +167,7 @@ def get_events(
 
 @app.get(
     "/events/search",
+    dependencies=USER_REQUIRED,
     tags=["event"],
     summary="Search events by query",
     response_description="One page of matching events, newest first",
@@ -184,6 +194,7 @@ def search_events(
 
 @app.get(
     "/events/{event_id}",
+    dependencies=USER_REQUIRED,
     response_model=Event,
     tags=["event"],
     summary="Retrieve an event by ID",
