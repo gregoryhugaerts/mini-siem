@@ -2,11 +2,13 @@ from contextlib import asynccontextmanager
 from typing import cast
 
 import lark
-from fastapi import Depends, FastAPI, HTTPException
-from sqlmodel import Session, select
+from fastapi import Depends, FastAPI, HTTPException, Query
+from sqlmodel import Session, func, select
+from sqlmodel.sql._expression_select_cls import SelectOfScalar
 
 from mini_siem.models import (
     Event,
+    EventPage,
     Source,
     SourceCreate,
     SourceUpdate,
@@ -116,28 +118,56 @@ def add_event(
     return {"created": len(events)}
 
 
+# Shared paging parameters for the event list endpoints.
+MAX_PAGE_SIZE = 1000
+Limit = Query(100, ge=1, le=MAX_PAGE_SIZE, description="Events per page")
+Offset = Query(0, ge=0, description="Matching events to skip")
+
+
+def _paginate(
+    session: Session, statement: SelectOfScalar[Event], limit: int, offset: int
+) -> EventPage:
+    """Runs an event query one page at a time, newest events first.
+
+    Ordering by id as well as timestamp keeps the order stable when several
+    events share a timestamp, so no event shows up on two pages or none.
+    """
+    total = session.exec(select(func.count()).select_from(statement.subquery())).one()
+    items = session.exec(
+        statement.order_by(Event.timestamp.desc().nulls_last(), Event.id.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return EventPage(items=list(items), total=total, limit=limit, offset=offset)
+
+
 @app.get(
     "/events",
     tags=["event"],
-    summary="Get all events",
-    response_description="List of events",
-    response_model=list[Event],
+    summary="List events, newest first",
+    response_description="One page of events",
+    response_model=EventPage,
 )
-def get_events(session: Session = Depends(get_session)):
-    events = session.exec(select(Event)).all()
-    return events
+def get_events(
+    limit: int = Limit,
+    offset: int = Offset,
+    session: Session = Depends(get_session),
+):
+    return _paginate(session, select(Event), limit, offset)
 
 
 @app.get(
     "/events/search",
     tags=["event"],
     summary="Search events by query",
-    response_description="List of matching events",
-    response_model=list[Event],
+    response_description="One page of matching events, newest first",
+    response_model=EventPage,
     responses={400: {"description": "The query is invalid"}},
 )
 def search_events(
     query: str,
+    limit: int = Limit,
+    offset: int = Offset,
     session: Session = Depends(get_session),
 ):
     try:
@@ -149,7 +179,7 @@ def search_events(
         ) from exc
     except QueryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return session.exec(sql_query).all()
+    return _paginate(session, sql_query, limit, offset)
 
 
 @app.get(

@@ -96,6 +96,23 @@ class SourceUpdate(SQLModel):
     description: str | None = None
 
 
+class EventPage(SQLModel):
+    """One page of events, newest first.
+
+    Attributes:
+    items (list[Event]): The events on this page.
+    total (int): How many events match in total, across all pages.
+    limit (int): The page size that was requested.
+    offset (int): How many matching events were skipped before this page.
+
+    """
+
+    items: list[Event]
+    total: int
+    limit: int
+    offset: int
+
+
 class Alert(SQLModel, table=True):
     """Represents an alert triggered by a rule.
 
