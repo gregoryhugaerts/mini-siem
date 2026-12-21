@@ -1,51 +1,32 @@
-"""SQL Query Parser and Generator Module
+"""The Mini SIEM query language: parsing and translation to SQL.
 
-This module provides functionality for parsing and generating SQL queries based on a custom grammar.
-It uses the Lark library for parsing and the SQLModel library for generating SQL queries.
+A query is comparisons (``field operator value``) combined with ``and``,
+``or``, ``not`` and brackets. The user-facing reference is
+docs/query-syntax.md; keep it in step with this module.
 
-The module defines a grammar for parsing queries, which can be used to filter events based on various attributes.
-It also provides functions for generating SQL queries from parsed query trees.
+    data.src_ip in 10.30.1.0/24 and data.EventID = 4625 and timestamp > now-15m
 
-Supports:
-    - Comparisons: >, <, =, <=, >=, !=, in, ~ (substring match), !~ (negated substring match)
-    - Grouping via parentheses: (a and b) or c
-    - Negation: not a, not (a or b)
-    - Whitespace tolerant: "id = 1 and timestamp > 5" and "id=1 and timestamp>5"
-      both parse identically -- the original grammar only tolerated the
-      latter, which was undocumented and not obvious from the code alone.
+The parser (Lark) turns the text into a tree; generate_event_sql_query()
+turns the tree into a SQLAlchemy select over Event. Values that can't be
+used as written raise QueryError, which the API reports as a 400.
 
-Classes:
-    None
-
-Functions:
-    generate_event_sql_query(tree: lark.Tree) -> SelectOfScalar:
-        Generates a SQL query from a parsed query tree.
-    _eval(node) -> ColumnElement[bool]:
-        Recursively evaluates a parsed query tree node (filter, and_expr,
-        or_expr, not_expr, or a parenthesized atom) into a SQLAlchemy
-        boolean expression.
-    _handle_filter(filter) -> ColumnElement[bool]:
-        Handles a filter node in the parsed query tree.
-    _parse_value(value_node):
-        Converts a parsed `value` node into a real Python value.
-
-Variables:
-    query_grammar (str):
-        The grammar for parsing queries.
-    parser (lark.Lark):
-        The parser instance for the query grammar.
+Two SQLite functions from mini_siem.sqlfuncs do the comparisons SQL can't:
+mini_num (text that reads as a number) and mini_ip_in (CIDR ranges).
 """
 
+import ipaddress
 import operator
-from datetime import datetime, timezone
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import cast
 
 import lark
-from sqlalchemy import ColumnElement, not_ as sql_not
+from sqlalchemy import ColumnElement, false, func, not_ as sql_not
 from sqlmodel import and_, or_, select
 from sqlmodel.sql._expression_select_cls import SelectOfScalar
 
-from mini_siem.models import Event, to_utc_naive
+from mini_siem.models import Event, Source, to_utc_naive
 
 query_grammar = r"""
     start: query
@@ -57,22 +38,29 @@ query_grammar = r"""
     ?atom: filter
          | "(" query ")"
     filter: attr cmp value | nested_attr cmp value
-    cmp: ">" | "<" | "=" |  "<=" | ">=" | "!=" | "in" | "~" | "!~"
+    cmp: ">=" | "<=" | "!=" | "!~" | ">" | "<" | "=" | "~"
+       | IN | STARTSWITH | ENDSWITH
     attr: "id" | "timestamp" | "source"
     nested_attr: "data" ( "." key )*
     key: CNAME
-    value: SIGNED_NUMBER | ESCAPED_STRING | VARIABLE | list
+    value: RELTIME | IPV4 | SIGNED_NUMBER | ESCAPED_STRING | VARIABLE | list
     list: "[" value ("," value)* "]"
     AND.2: "and"
     OR.2: "or"
     NOT.2: "not"
+    IN.2: "in"
+    STARTSWITH.2: "startswith"
+    ENDSWITH.2: "endswith"
+    // now, now-15m, now - 2h ... (s, m, h, d or w). Not part of a longer word.
+    RELTIME.3: /now(?![A-Za-z0-9_])(\s*-\s*\d+\s*[smhdw](?![A-Za-z0-9_]))?/
+    // An IPv4 address, optionally with a /prefix (a network).
+    IPV4.3: /\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?(?![\d.])/
     %import common.CNAME
     %import common.ESCAPED_STRING
     %import common.SIGNED_NUMBER
     %import common.WS
     %ignore WS
     VARIABLE: /[a-zA-Z_][a-zA-Z_0-9]*/
-    NUMBER: /\d+/
 """
 
 parser = lark.Lark(query_grammar, start="start", keep_all_tokens=True)
@@ -81,121 +69,87 @@ parser = lark.Lark(query_grammar, start="start", keep_all_tokens=True)
 class QueryError(ValueError):
     """A query that parsed but cannot be turned into SQL (bad value or type)."""
 
-# `in` needs a real Python list and SQLAlchemy's own .in_(), not a
-# scalar operator -- kept separate from _SCALAR_OPS below rather than
-# forced into the same dispatch table.
-_SPECIAL_OPS = {"in"}
 
-_SCALAR_OPS = {
+@dataclass(frozen=True)
+class RelativeTime:
+    """``now`` or ``now-<n><unit>``: resolved when the query runs."""
+
+    ago: timedelta
+
+    def resolve(self) -> datetime:
+        return datetime.now(timezone.utc).replace(tzinfo=None) - self.ago
+
+
+@dataclass(frozen=True)
+class Network:
+    """An IPv4 network written as CIDR, e.g. 10.30.1.0/24."""
+
+    network: ipaddress.IPv4Network
+
+    def __str__(self) -> str:
+        return str(self.network)
+
+
+_UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+
+_ORDERING = {
     ">": operator.gt,
     "<": operator.lt,
-    "=": operator.eq,
     ">=": operator.ge,
     "<=": operator.le,
-    "!=": operator.ne,
-    # Substring match -- compiles to LIKE '%value%', works on SQLite
-    # with no extra setup. True regex would need a REGEXP function
-    # registered on the connection (SQLite has none built in); worth
-    # adding later if substring matching proves insufficient.
-    "~": lambda col, val: col.contains(val),
-    "!~": lambda col, val: ~col.contains(val),
 }
+_TEXT_MATCH = {"~", "!~", "startswith", "endswith"}
+_NEGATED = {"!=": "=", "!~": "~"}
 
 
 def generate_event_sql_query(tree: lark.Tree) -> SelectOfScalar:
     """Generates a SQL query from a parsed query tree.
 
-    Args:
-        tree (lark.Tree): The parsed query tree
-
-    Returns:
-        SelectOfScalar: The generated SQL query
-
     Example:
-        >>> query_tree = parser.parse("id = 1 and timestamp > 1643723400")
-        >>> sql_query = generate_event_sql_query(query_tree)
-
+        >>> generate_event_sql_query(parser.parse("id = 1 and timestamp > now-1h"))
     """
-    query = select(Event)
-    clause = _eval(tree.children[0])
-    if clause is not None:
-        query = query.where(clause)
-    return query
+    return select(Event).where(_eval(tree.children[0]))
 
 
 def _eval(node) -> ColumnElement[bool]:
-    """Recursively evaluates any node in the parsed query tree.
-
-    Replaces the original _handle_query/_handle_filter split with a
-    single recursive dispatcher, since grouping and negation mean a
-    node can now be a filter, an and_expr/or_expr chain, a negated
-    sub-expression, or a parenthesized atom -- more shapes than the
-    original flat two-branch design accounted for.
-
-    Args:
-        node (lark.Tree): any node produced by the grammar above
-
-    Returns:
-        ColumnElement[bool]: the resulting SQLAlchemy boolean expression
-    """
+    """Recursively turns a tree node (filter, and/or chain, not, brackets) into SQL."""
     if node.data == "filter":
         return _handle_filter(node)
 
     if node.data == "not_expr":
         # children: [NOT token, <nested not_expr or atom>]
-        inner = node.children[1]
-        return sql_not(_eval(inner))
+        return sql_not(_eval(node.children[1]))
 
     if node.data == "atom":
-        # children may include literal "(" / ")" tokens (kept due to
-        # keep_all_tokens=True) alongside the real nested query --
-        # filter down to the one Tree child rather than assuming a
-        # fixed position.
-        inner = next(c for c in node.children if isinstance(c, lark.Tree))
-        return _eval(inner)
+        # Brackets: the children include the "(" and ")" tokens.
+        return _eval(next(c for c in node.children if isinstance(c, lark.Tree)))
 
     if node.data in ("and_expr", "or_expr"):
-        # children alternate: filter/expr, AND-or-OR token, filter/expr, ...
+        # children alternate: expr, AND/OR token, expr, ...
         result = _eval(node.children[0])
-        i = 1
-        while i < len(node.children):
-            op_token = cast(lark.Token, node.children[i])
-            right = _eval(node.children[i + 1])
-            if op_token.type == "AND":
-                result = and_(result, right)
-            elif op_token.type == "OR":
-                result = or_(result, right)
-            else:
-                raise ValueError(
-                    "Unexpected token; expected AND or OR, got %s" % op_token.type
-                )
-            i += 2
+        for op_token, right in zip(node.children[1::2], node.children[2::2]):
+            combine = and_ if cast(lark.Token, op_token).type == "AND" else or_
+            result = combine(result, _eval(right))
         return result
 
     raise ValueError("Unexpected node type: %s" % node.data)
 
 
+# Values ---------------------------------------------------------------------
+
+
+def _unescape(quoted: str) -> str:
+    r"""Strips the quotes and resolves \" and \\. Any other backslash is kept
+    as typed, so Windows paths like "C:\Windows" work without doubling."""
+    return re.sub(r'\\(["\\])', r"\1", quoted[1:-1])
+
+
 def _parse_value(value_node: lark.Tree):
-    """Converts a parsed `value` node into a real Python value.
-
-    Handles scalars (numbers, quoted strings, bare identifiers) and
-    list literals for the `in` operator. String tokens have their
-    surrounding quotes stripped -- ESCAPED_STRING's raw token text
-    includes the quote characters, which previously meant every
-    string comparison was silently comparing against a quoted literal
-    rather than the intended bare value.
-
-    Args:
-        value_node (lark.Tree): the `value` rule's parse node
-
-    Returns:
-        str | int | float | list: the corresponding Python value
-    """
+    """Converts a `value` node into str, int, float, RelativeTime, Network or a list."""
     child = value_node.children[0]
 
     if isinstance(child, lark.Tree) and child.data == "list":
-        # list children include literal "[" / "]" / "," tokens due to
-        # keep_all_tokens=True -- only recurse into actual `value` subtrees.
+        # The children include the "[", "," and "]" tokens.
         return [
             _parse_value(item)
             for item in child.children
@@ -204,103 +158,198 @@ def _parse_value(value_node: lark.Tree):
 
     token = cast(lark.Token, child)
     if token.type == "ESCAPED_STRING":
-        return token.value[1:-1]  # strip the surrounding quotes
+        return _unescape(token.value)
     if token.type == "SIGNED_NUMBER":
         return float(token.value) if "." in token.value else int(token.value)
-    return token.value  # VARIABLE -- bare identifier, left as-is
+    if token.type == "RELTIME":
+        match = re.fullmatch(r"now(?:\s*-\s*(\d+)\s*([smhdw]))?", token.value)
+        assert match is not None
+        amount, unit = match.groups()
+        return RelativeTime(timedelta(**{_UNITS[unit]: int(amount)}) if amount else timedelta())
+    if token.type == "IPV4":
+        try:
+            if "/" in token.value:
+                return Network(ipaddress.IPv4Network(token.value, strict=False))
+            return str(ipaddress.IPv4Address(token.value))
+        except ValueError as exc:
+            raise QueryError("Invalid IP address or network: %s" % token.value) from exc
+    return token.value  # VARIABLE: a bare word, used as text
 
 
-def _json_typed(column, value):
-    """Extracts a JSON element as a SQL scalar matching the comparison value.
-
-    A raw JSON element (``data['x']``) compiles to ``JSON_QUOTE(JSON_EXTRACT(...))``
-    on SQLite, i.e. JSON *text*. Comparing that against a plain literal is
-    wrong in two ways: ``= "10.0.0.5"`` never matches (the left side is
-    ``'"10.0.0.5"'``), and ``> 100`` always matches (SQLite orders any text
-    above any number). Casting via as_string/as_integer/as_float yields the
-    bare JSON value so comparisons behave as written.
-
-    Args:
-        column: a JSON element expression (``Event.data[path]``)
-        value: the Python value it is compared with (or a list, for ``in``)
-
-    Returns:
-        the typed SQL expression
-    """
-    items = value if isinstance(value, list) else [value]
-    if items and all(isinstance(v, int) and not isinstance(v, bool) for v in items):
-        return column.as_integer()
-    if items and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in items):
-        return column.as_float()
-    if items and all(isinstance(v, str) for v in items):
-        return column.as_string()
-    raise QueryError("Cannot mix numbers and strings in one comparison: %r" % (value,))
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _timestamp_value(value):
-    """Converts a query value for the ``timestamp`` column into a datetime.
-
-    Accepts ISO-8601 strings ("2024-01-01", "2024-01-01T12:00:00") and
-    Unix epoch seconds. Without this, SQLite compares its stored timestamp
-    text against the raw literal, and any number compares as smaller than
-    any text, so ``timestamp > 1643723400`` matched nothing.
-    """
-    if isinstance(value, list):
-        return [_timestamp_value(v) for v in value]
-    if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value, tz=timezone.utc).replace(tzinfo=None)
+def _as_number(text: str) -> float | None:
+    """The number a text value reads as, if any ("4625" -> 4625.0)."""
     try:
-        # Stored timestamps are UTC, so an offset in the query is converted too.
-        return to_utc_naive(datetime.fromisoformat(value))
-    except ValueError as exc:
-        raise QueryError("Invalid timestamp %r; use ISO-8601 or epoch seconds" % value) from exc
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _describe(value) -> str:
+    if isinstance(value, RelativeTime):
+        return "a relative time"
+    if isinstance(value, Network):
+        return "an IP network"
+    return repr(value)
+
+
+# Comparisons ----------------------------------------------------------------
 
 
 def _handle_filter(filter: lark.Tree) -> ColumnElement[bool]:
-    """Handles a filter node in the parsed query tree.
-
-    Args:
-        filter (lark.Tree): The filter node
-
-    Returns:
-        ColumnElement[bool]: The resulting filter clause
-
-    """
-    attr_or_nested_attr = filter.children[0]
+    target = filter.children[0]
     cmp: str = cast(lark.Token, filter.children[1].children[0]).value
     value = _parse_value(filter.children[2])
 
-    if cmp in _SPECIAL_OPS and not isinstance(value, list):
-        raise QueryError("`in` requires a list value, e.g. field in [1, 2, 3]")
-    if cmp not in _SPECIAL_OPS and isinstance(value, list):
+    if cmp == "in" and not isinstance(value, (list, Network)):
+        raise QueryError("`in` needs a list or an IP network, e.g. field in [1, 2, 3]")
+    if cmp != "in" and isinstance(value, list):
         raise QueryError("A list value is only allowed with `in`")
 
-    if attr_or_nested_attr.data == "attr":
-        attr_name = cast(lark.Token, attr_or_nested_attr.children[0]).value
-        column = getattr(Event, attr_name)
-        if attr_name == "timestamp":
-            value = _timestamp_value(value)
-    elif attr_or_nested_attr.data == "nested_attr":
+    # Negations are built from the positive comparison. Note that a field an
+    # event doesn't have never matches either way (SQL NULL), see the docs.
+    if cmp in _NEGATED:
+        return sql_not(_compare(target, _NEGATED[cmp], value))
+    return _compare(target, cmp, value)
+
+
+def _compare(target: lark.Tree, cmp: str, value) -> ColumnElement[bool]:
+    if target.data == "nested_attr":
         # children: ["data" token, "." token, key tree, "." token, key tree, ...]
-        nested_attr_path = [
+        path = [
             cast(lark.Token, part.children[0]).value
-            for part in attr_or_nested_attr.children
+            for part in target.children
             if isinstance(part, lark.Tree) and part.data == "key"
         ]
-        if not nested_attr_path:
+        if not path:
             raise QueryError("Query a field inside data, e.g. data.src_ip")
-        path = nested_attr_path[0] if len(nested_attr_path) == 1 else tuple(nested_attr_path)
-        element = Event.data[path]
-        if cmp in ("~", "!~"):
-            if not isinstance(value, str):
-                raise QueryError("`%s` needs a string value" % cmp)
-            column = element.as_string()
-        else:
-            column = _json_typed(element, value)
-    else:
-        raise ValueError("Unexpected filter target: %s" % attr_or_nested_attr.data)
+        return _compare_data(path, cmp, value)
 
-    if cmp in _SPECIAL_OPS:
+    name = cast(lark.Token, target.children[0]).value
+    if name == "timestamp":
+        return _compare_timestamp(cmp, value)
+    if name == "source":
+        return _compare_source(cmp, value)
+    return _compare_plain(Event.id, "id", cmp, value)
+
+
+def _values(value) -> list:
+    return value if isinstance(value, list) else [value]
+
+
+def _text_match(column, cmp: str, text) -> ColumnElement[bool]:
+    """~, startswith, endswith: case-insensitive (for ASCII letters), and
+    % and _ in the text are matched literally."""
+    if not isinstance(text, str):
+        raise QueryError("`%s` needs a text value, not %s" % (cmp, _describe(text)))
+    if cmp == "~":
+        return column.contains(text, autoescape=True)
+    if cmp == "startswith":
+        return column.startswith(text, autoescape=True)
+    return column.endswith(text, autoescape=True)
+
+
+def _compare_plain(column, name: str, cmp: str, value) -> ColumnElement[bool]:
+    """id (and source ids): numbers only."""
+    for v in _values(value):
+        if not _is_number(v):
+            raise QueryError("`%s` is compared with numbers, not %s" % (name, _describe(v)))
+    if cmp in _TEXT_MATCH:
+        raise QueryError("`%s` can't be used with `%s`" % (cmp, name))
+    if cmp == "in":
         return column.in_(value)
+    if cmp == "=":
+        return column == value
+    return _ORDERING[cmp](column, value)
 
-    return _SCALAR_OPS[cmp](column, value)
+
+def _compare_source(cmp: str, value) -> ColumnElement[bool]:
+    """source = 3 compares the id; source = "lab-win-security" (or any text
+    operator) compares the source's name."""
+    values = _values(value)
+    if all(_is_number(v) for v in values):
+        return _compare_plain(Event.source, "source", cmp, value)
+    if not all(isinstance(v, str) for v in values):
+        raise QueryError("Compare `source` with ids or with names, not both")
+    if cmp in _ORDERING:
+        raise QueryError("Source names can't be compared with `%s`" % cmp)
+    if cmp in _TEXT_MATCH:
+        names = _text_match(Source.name, cmp, value)
+    elif cmp == "in":
+        names = Source.name.in_(values)
+    else:
+        names = Source.name == value
+    return Event.source.in_(select(Source.id).where(names))
+
+
+def _timestamp_value(value) -> datetime:
+    """A query value for `timestamp` as a UTC datetime: ISO-8601 text (with
+    or without an offset), Unix epoch seconds, or now / now-<n><unit>."""
+    if isinstance(value, RelativeTime):
+        return value.resolve()
+    if _is_number(value):
+        return datetime.fromtimestamp(value, tz=timezone.utc).replace(tzinfo=None)
+    if isinstance(value, str):
+        try:
+            # Stored timestamps are UTC, so an offset in the query is converted too.
+            return to_utc_naive(datetime.fromisoformat(value))
+        except ValueError:
+            pass
+    raise QueryError(
+        "Invalid timestamp %s; use ISO-8601, epoch seconds or now-15m" % _describe(value)
+    )
+
+
+def _compare_timestamp(cmp: str, value) -> ColumnElement[bool]:
+    if cmp in _TEXT_MATCH:
+        raise QueryError("`%s` can't be used with `timestamp`" % cmp)
+    if cmp == "in":
+        return Event.timestamp.in_([_timestamp_value(v) for v in _values(value)])
+    moment = _timestamp_value(value)
+    if cmp == "=":
+        return Event.timestamp == moment
+    return _ORDERING[cmp](Event.timestamp, moment)
+
+
+def _compare_data(path: list[str], cmp: str, value) -> ColumnElement[bool]:
+    # The JSON value itself, as SQLite stores it: a number stays a number and
+    # text stays text (data['x'] would give JSON-quoted text instead).
+    json_path = "$" + "".join('."%s"' % key for key in path)
+    raw = func.json_extract(Event.data, json_path)
+    text = Event.data[path[0] if len(path) == 1 else tuple(path)].as_string()
+    number = func.mini_num(raw)
+
+    if any(isinstance(v, RelativeTime) for v in _values(value)):
+        raise QueryError("Relative times like now-15m only work with `timestamp`")
+
+    if cmp in _TEXT_MATCH:
+        return _text_match(text, cmp, value)
+
+    if cmp in _ORDERING:
+        if isinstance(value, Network):
+            raise QueryError("Use `in` (or `=`) with an IP network, not `%s`" % cmp)
+        if _is_number(value):
+            # Numeric order, also for numbers stored as text ("4625").
+            # Text that isn't a number never matches.
+            return _ORDERING[cmp](number, value)
+        return _ORDERING[cmp](text, value)  # text order
+
+    # = and in: match if any of the values matches.
+    terms = []
+    for v in _values(value):
+        if isinstance(v, Network):
+            terms.append(func.mini_ip_in(text, str(v)) == 1)
+        elif _is_number(v):
+            # 4625 matches the number 4625 and the text "4625".
+            terms.append(number == v)
+        else:
+            # "4625" matches the text "4625" and the number 4625.
+            as_number = _as_number(v)
+            if as_number is None:
+                terms.append(text == v)
+            else:
+                terms.append(or_(text == v, number == as_number))
+    return or_(*terms) if terms else false()

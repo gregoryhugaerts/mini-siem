@@ -55,7 +55,6 @@ def test_query_results(session, events, query, expected):
     [
         "id in 1",
         "id = [1, 2]",
-        'data.x in [1, "a"]',
         'timestamp > "not a date"',
         "data = 1",
         "data.x ~ 5",

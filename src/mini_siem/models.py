@@ -19,6 +19,9 @@ from pydantic import field_validator
 from sqlalchemy import JSON, TIMESTAMP, Column
 from sqlmodel import Field, SQLModel, create_engine
 
+# Registers the SQL functions the query parser uses on every SQLite connection.
+import mini_siem.sqlfuncs  # noqa: F401  isort: skip
+
 # Define the SQLite database file name
 _sqlite_file_name = "database.db"
 # Construct the SQLite URL
@@ -135,6 +138,8 @@ class EventPage(SQLModel):
     total (int): How many events match in total, across all pages.
     limit (int): The page size that was requested.
     offset (int): How many matching events were skipped before this page.
+    next_cursor (str | None): Pass as ``cursor`` to get the next page; None
+        on the last page. Unlike offset, it isn't shifted by new events.
 
     """
 
@@ -142,6 +147,7 @@ class EventPage(SQLModel):
     total: int
     limit: int
     offset: int
+    next_cursor: str | None = None
 
 
 class Alert(SQLModel, table=True):

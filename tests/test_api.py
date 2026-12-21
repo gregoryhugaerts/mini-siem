@@ -46,7 +46,7 @@ def test_search_syntax_error_is_400(client):
 def test_search_bad_value_is_400(client):
     resp = client.get("/events/search", params={"query": "id in 1"})
     assert resp.status_code == 400
-    assert "`in` requires a list" in resp.json()["detail"]
+    assert "`in` needs a list" in resp.json()["detail"]
 
 
 def _add_events(client, n, timestamp=lambda i: f"2024-01-{i + 1:02d}T00:00:00"):
@@ -71,7 +71,7 @@ def test_events_are_paged_newest_first(client):
 def test_paging_past_the_end_is_empty(client):
     _add_events(client, 3)
     page = client.get("/events", params={"offset": 10}).json()
-    assert page == {"items": [], "total": 3, "limit": 100, "offset": 10}
+    assert page == {"items": [], "total": 3, "limit": 100, "offset": 10, "next_cursor": None}
 
 
 def test_events_without_timestamp_sort_last(client):
@@ -159,3 +159,62 @@ def test_one_bad_event_rejects_the_whole_batch(client):
     # The error points at the second event in the list.
     assert any(1 in error["loc"] for error in resp.json()["detail"])
     assert client.get("/events").json()["total"] == 0
+
+
+def _follow_cursors(client, path, **params):
+    """Every page via next_cursor; returns (ids, number of pages)."""
+    ids, pages, cursor = [], 0, None
+    while True:
+        query = dict(params, **({"cursor": cursor} if cursor else {}))
+        page = client.get(path, params=query).json()
+        ids += [e["id"] for e in page["items"]]
+        pages += 1
+        cursor = page["next_cursor"]
+        if cursor is None:
+            return ids, pages
+
+
+def test_cursor_paging_visits_every_event_once(client):
+    # Shared timestamps and events without one: the hard cases for the order.
+    _add_events(client, 9, timestamp=lambda i: None if i in (2, 5) else f"2024-01-0{i % 3 + 1}T00:00:00")
+    expected = [e["id"] for e in client.get("/events").json()["items"]]
+    ids, pages = _follow_cursors(client, "/events", limit=2)
+    assert ids == expected
+    assert pages == 5
+
+
+def test_last_page_has_no_cursor(client):
+    _add_events(client, 4)
+    assert client.get("/events", params={"limit": 4}).json()["next_cursor"] is None
+    assert client.get("/events", params={"limit": 3}).json()["next_cursor"] is not None
+
+
+def test_cursor_is_not_shifted_by_new_events(client):
+    _add_events(client, 6)
+    first = client.get("/events", params={"limit": 3}).json()
+    # New events arrive (newer than everything) between two page reads.
+    _add_events(client, 4, timestamp=lambda i: f"2030-01-01T00:00:0{i}")
+    by_cursor = client.get("/events", params={"limit": 3, "cursor": first["next_cursor"]}).json()
+    by_offset = client.get("/events", params={"limit": 3, "offset": 3}).json()
+    assert [e["data"]["n"] for e in by_cursor["items"]] == [2, 1, 0]
+    assert [e["data"]["n"] for e in by_offset["items"]] != [2, 1, 0]  # what offsets got wrong
+
+
+def test_search_follows_cursors(client):
+    _add_events(client, 7)
+    ids, _ = _follow_cursors(client, "/events/search", query="data.n >= 2", limit=2)
+    assert len(ids) == 5 and len(set(ids)) == 5
+
+
+@pytest.mark.parametrize("cursor", ["nope", "e30", "eyJ0IjogMSwgImkiOiAiMSJ9", "!!!"])
+def test_bad_cursor_is_400(client, cursor):
+    resp = client.get("/events", params={"cursor": cursor})
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "Invalid cursor."
+
+
+def test_cursor_and_offset_together_is_400(client):
+    _add_events(client, 3)
+    cursor = client.get("/events", params={"limit": 1}).json()["next_cursor"]
+    resp = client.get("/events", params={"cursor": cursor, "offset": 1})
+    assert resp.status_code == 400

@@ -1,9 +1,8 @@
 from contextlib import asynccontextmanager
 
 import lark
-from fastapi import Depends, FastAPI, HTTPException, Query
-from sqlmodel import Session, func, select
-from sqlmodel.sql._expression_select_cls import SelectOfScalar
+from fastapi import Depends, FastAPI, HTTPException
+from sqlmodel import Session, select
 
 from mini_siem import auth
 from mini_siem.auth import current_user
@@ -17,6 +16,7 @@ from mini_siem.models import (
     SourceUpdate,
     create_database,
 )
+from mini_siem.paging import Cursor, Limit, Offset, paginate
 from mini_siem.parser import QueryError, generate_event_sql_query, parser
 from mini_siem.security import require_api_key
 
@@ -129,29 +129,6 @@ def add_event(
     return {"created": len(events)}
 
 
-# Shared paging parameters for the event list endpoints.
-MAX_PAGE_SIZE = 1000
-Limit = Query(100, ge=1, le=MAX_PAGE_SIZE, description="Events per page")
-Offset = Query(0, ge=0, description="Matching events to skip")
-
-
-def _paginate(
-    session: Session, statement: SelectOfScalar[Event], limit: int, offset: int
-) -> EventPage:
-    """Runs an event query one page at a time, newest events first.
-
-    Ordering by id as well as timestamp keeps the order stable when several
-    events share a timestamp, so no event shows up on two pages or none.
-    """
-    total = session.exec(select(func.count()).select_from(statement.subquery())).one()
-    items = session.exec(
-        statement.order_by(Event.timestamp.desc().nulls_last(), Event.id.desc())
-        .limit(limit)
-        .offset(offset)
-    ).all()
-    return EventPage(items=list(items), total=total, limit=limit, offset=offset)
-
-
 @app.get(
     "/events",
     dependencies=USER_REQUIRED,
@@ -163,9 +140,10 @@ def _paginate(
 def get_events(
     limit: int = Limit,
     offset: int = Offset,
+    cursor: str | None = Cursor,
     session: Session = Depends(get_session),
 ):
-    return _paginate(session, select(Event), limit, offset)
+    return paginate(session, select(Event), limit, offset, cursor)
 
 
 @app.get(
@@ -181,6 +159,7 @@ def search_events(
     query: str,
     limit: int = Limit,
     offset: int = Offset,
+    cursor: str | None = Cursor,
     session: Session = Depends(get_session),
 ):
     try:
@@ -192,7 +171,7 @@ def search_events(
         ) from exc
     except QueryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return _paginate(session, sql_query, limit, offset)
+    return paginate(session, sql_query, limit, offset, cursor)
 
 
 @app.get(
