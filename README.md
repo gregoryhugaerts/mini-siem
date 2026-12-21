@@ -12,6 +12,12 @@ This project is an exploration in making a small basic Security Information and 
 
 By using this project, you acknowledge that you understand it is not intended for production use and may cause unintended consequences. Use at your own risk.
 
+**Searching**
+
+Events are searched with a small query language, for example
+`data.src_ip = "10.0.0.5" and data.alert.severity <= 2`. See
+[docs/query-syntax.md](docs/query-syntax.md) for the full syntax.
+
 **Running**
 
 Every request needs an `X-API-Key` header matching `MINI_SIEM_API_KEY`. Without it set, the API refuses all requests.
