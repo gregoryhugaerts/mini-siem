@@ -14,6 +14,7 @@ The database schema is defined using SQLModel, and the `create_database` functio
 
 from datetime import datetime, timezone
 from enum import Enum
+from typing import Any
 
 from pydantic import field_validator
 from sqlalchemy import JSON, TIMESTAMP, Column
@@ -148,6 +149,27 @@ class EventPage(SQLModel):
     limit: int
     offset: int
     next_cursor: str | None = None
+
+
+class StatsPage(SQLModel):
+    """One page of `| stats` results: grouped rows instead of events.
+
+    Attributes:
+    columns (list[str]): Column names, in order: span bucket (`time`), group
+        fields, then aggregates.
+    rows (list[dict]): One dict per group, column name -> value.
+    row_queries (list[str | None]): For each row, a query listing the events
+        it counts (None when a group value can't be written as a filter).
+    total (int): How many groups there are, across all pages.
+    limit (int), offset (int): As for EventPage.
+    """
+
+    columns: list[str]
+    rows: list[dict[str, Any]]
+    row_queries: list[str | None]
+    total: int
+    limit: int
+    offset: int
 
 
 class Alert(SQLModel, table=True):

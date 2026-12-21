@@ -9,7 +9,8 @@ data.src_ip = "203.0.113.66" and (data.outcome = "success" or data.alert.severit
 
 A query is one or more **comparisons** (`field operator value`), combined
 with `and`, `or` and `not`. Results come back newest first, one page at a
-time.
+time. An empty query lists every event. Add `| stats` to count and group
+instead (see [Counting and grouping](#counting-and-grouping-stats)).
 
 ## Fields
 
@@ -128,8 +129,98 @@ not (data.action = "allow" or data.action = "block")
 
 * `not` comes first, then `and`, then `or`. So
   `a or b and c` means `a or (b and c)`. Use brackets when in doubt.
-* `and`, `or`, `not`, `in`, `startswith` and `endswith` must be
-  **lowercase**: `AND` is a syntax error.
+* `and`, `or`, `not`, `in`, `startswith` and `endswith` (and `stats`,
+  `by`, `span`, `as`, `where`, `sort`) must be **lowercase**: `AND` is a
+  syntax error.
+
+## Counting and grouping: `| stats`
+
+Put `| stats` after a filter to count events instead of listing them:
+
+```
+data.EventID = 4625
+| stats count, dc(data.TargetUserName) as users by data.IpAddress span 5m
+| where users > 5
+| sort -users
+```
+
+That finds password sprays: for each address and five-minute window, how
+many failed logons there were and against how many different accounts,
+keeping only windows with more than five accounts. Line breaks are
+optional.
+
+The filter is optional too: `| stats count by source` counts every event
+per source.
+
+### `stats`
+
+`| stats <aggregates> [by <fields>] [span <duration>]`
+
+| Aggregate | Gives |
+|---|---|
+| `count` | the number of events |
+| `count(f)` | events that have the field `f` |
+| `dc(f)` | the number of different values of `f` |
+| `min(f)`, `max(f)` | the smallest and largest value; works on `timestamp` (first and last seen) |
+| `sum(f)`, `avg(f)` | the total and average of the numbers in `f`; text that reads as a number counts, other text is skipped |
+
+Separate aggregates with commas. Add `as <name>` to name a column:
+`dc(data.client) as clients`.
+
+* **`by`** groups by up to five fields (`data.<path>`, `source`, `id`,
+  `timestamp`), separated by commas. Without `by` there is one row for
+  everything.
+* **`span`** also groups by time, in buckets of a number and a unit: `30s`,
+  `5m`, `1h`, `1d`, `1w`. Buckets start at whole multiples of the span
+  (in UTC), so `span 1h` buckets start on the hour.
+* A number and the same number as text (`4625` and `"4625"`) are separate
+  groups, although a filter matches both.
+
+### Columns
+
+Each result row has, in this order: `time` (the start of the bucket, with
+`span`), the `by` fields as written (`data.IpAddress`, `source`), then the
+aggregates by their `as` name or as written (`count`, `dc(data.User)`).
+
+### `where`
+
+`| where` keeps only the rows that match, like a filter but on the
+columns: `| where count >= 10 and users > 3`. It supports `=` `!=` `<` `>`
+`<=` `>=` and `in`, with `and`, `or`, `not` and brackets. Refer to a column
+by its name: `users`, `count`, `data.IpAddress`, or the aggregate as
+written, `dc(data.TargetUserName)`. To filter on time, use `timestamp` in
+the filter before `| stats`.
+
+### `sort`
+
+`| sort <column>, ...` orders the rows; `-` in front sorts biggest first:
+`| sort -count`, `| sort clients, -count`. Without `sort`, rows with
+`span` come in time order and other rows biggest first aggregate first.
+
+### The events behind a row
+
+Every row comes with a query for the events it counted: the filter, plus
+`field = value` for each group and the bucket's time range. In the
+frontend, the row's **Events →** link opens it. Rows grouped on a missing
+field have no link.
+
+### More examples
+
+```
+# Failed logons per account, the most first
+data.EventID = 4625 | stats count by data.TargetUserName
+
+# Beaconing: destinations with one client and one response size
+source = "lab-bcn-proxy"
+| stats count, dc(data.client) as clients, dc(data.bytes_in) as sizes by data.host
+| where clients = 1 and count > 20
+
+# First and last time each account logged on to each host
+data.EventID = 4624 | stats count, min(timestamp) as first, max(timestamp) as last by data.TargetUserName, data.Computer
+
+# Events per source per hour over the last day
+timestamp > now-1d | stats count by source span 1h
+```
 
 ## Missing fields
 
@@ -156,6 +247,9 @@ search box's error area (or as a `400` from the API):
 | `data.src in 10.0.0.0/33` | not a valid address or network |
 | `source > "lab"` | source names can't be ordered |
 | `data = 1` | `data` needs a path, such as `data.src_ip` |
+| `\| where count > 1` | `where` and `sort` only work after `\| stats` |
+| `\| stats count \| where users > 1` | no column `users`; the message lists the columns |
+| `\| stats count, count` | two columns with one name; rename one with `as` |
 
 ## Examples
 
@@ -210,7 +304,12 @@ data.CommandLine ~ "comsvcs.dll" and data.CommandLine ~ "MiniDump"
 ## Paging (API)
 
 `/events` and `/events/search` return a page: `items`, `total` (all
-matches), `limit`, `offset` and `next_cursor`. For the next page, either:
+matches), `limit`, `offset` and `next_cursor`. A query with `| stats`
+returns `columns`, `rows` (one object per row, column name to value),
+`row_queries`, `total` (all rows), `limit` and `offset` instead; those
+pages use `offset` only.
+
+For the next page of events, either:
 
 * pass `cursor=<next_cursor>`: continues right after the last event you
   got. New events arriving meanwhile don't shift it, so following the

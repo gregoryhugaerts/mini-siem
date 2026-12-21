@@ -29,7 +29,7 @@ from sqlmodel.sql._expression_select_cls import SelectOfScalar
 from mini_siem.models import Event, Source, to_utc_naive
 
 query_grammar = r"""
-    start: query
+    start: query? stage*
     ?query: or_expr
     ?or_expr: and_expr (OR and_expr)*
     ?and_expr: not_expr (AND not_expr)*
@@ -45,6 +45,36 @@ query_grammar = r"""
     key: CNAME
     value: RELTIME | IPV4 | SIGNED_NUMBER | ESCAPED_STRING | VARIABLE | list
     list: "[" value ("," value)* "]"
+
+    // Pipeline stages: query | stats ... | where ... | sort ...
+    stage: PIPE STATS aggs (BY fields)? (SPAN DURATION)?    -> stats_stage
+         | PIPE WHERE h_or_expr                           -> where_stage
+         | PIPE SORT sort_key ("," sort_key)*             -> sort_stage
+    aggs: agg ("," agg)*
+    agg: agg_call (AS VARIABLE)?
+    agg_call: COUNT ("(" field ")")? | AGG_FUNC "(" field ")"
+    fields: field ("," field)*
+    ?field: attr | nested_attr
+    ?h_or_expr: h_and_expr (OR h_and_expr)*
+    ?h_and_expr: h_not_expr (AND h_not_expr)*
+    ?h_not_expr: NOT h_not_expr
+               | h_atom
+    ?h_atom: h_cmp
+           | "(" h_or_expr ")"
+    h_cmp: colref cmp value
+    colref: agg_call | field | VARIABLE
+    sort_key: MINUS? colref
+    PIPE: "|"
+    MINUS: "-"
+    STATS.2: "stats"
+    WHERE.2: "where"
+    SORT.2: "sort"
+    BY.2: "by"
+    SPAN.2: "span"
+    AS.2: "as"
+    COUNT.2: "count"
+    AGG_FUNC.2: "dc" | "min" | "max" | "avg" | "sum"
+    DURATION.3: /\d+[smhdw](?![A-Za-z0-9_])/
     AND.2: "and"
     OR.2: "or"
     NOT.2: "not"
@@ -63,7 +93,7 @@ query_grammar = r"""
     VARIABLE: /[a-zA-Z_][a-zA-Z_0-9]*/
 """
 
-parser = lark.Lark(query_grammar, start="start", keep_all_tokens=True)
+parser = lark.Lark(query_grammar, start="start", keep_all_tokens=True, propagate_positions=True)
 
 
 class QueryError(ValueError):
@@ -102,37 +132,77 @@ _TEXT_MATCH = {"~", "!~", "startswith", "endswith"}
 _NEGATED = {"!=": "=", "!~": "~"}
 
 
+@dataclass
+class CompiledQuery:
+    """A parsed query: the event filter, and the stats pipeline if it has one."""
+
+    where: ColumnElement[bool] | None
+    filter_text: str | None  # the filter as typed, for drill-down queries
+    stages: list[lark.Tree]
+
+    @property
+    def is_stats(self) -> bool:
+        return bool(self.stages)
+
+    def events(self) -> SelectOfScalar:
+        statement = select(Event)
+        return statement if self.where is None else statement.where(self.where)
+
+
+def compile_query(text: str) -> CompiledQuery:
+    """Parses a query. Raises lark.exceptions.UnexpectedInput for syntax
+    errors and QueryError for values that don't fit."""
+    tree = parser.parse(text)
+    filter_node = next(
+        (c for c in tree.children if isinstance(c, lark.Tree) and not c.data.endswith("_stage")),
+        None,
+    )
+    stages = [c for c in tree.children if isinstance(c, lark.Tree) and c.data.endswith("_stage")]
+    where = filter_text = None
+    if filter_node is not None:
+        where = _eval(filter_node)
+        filter_text = text[filter_node.meta.start_pos : filter_node.meta.end_pos]
+    return CompiledQuery(where, filter_text, stages)
+
+
 def generate_event_sql_query(tree: lark.Tree) -> SelectOfScalar:
-    """Generates a SQL query from a parsed query tree.
+    """The event select for a parsed query without a stats pipeline.
 
     Example:
         >>> generate_event_sql_query(parser.parse("id = 1 and timestamp > now-1h"))
     """
-    return select(Event).where(_eval(tree.children[0]))
+    statement = select(Event)
+    for child in tree.children:
+        if isinstance(child, lark.Tree):
+            if child.data.endswith("_stage"):
+                raise QueryError("This query has a pipeline; use compile_query()")
+            statement = statement.where(_eval(child))
+    return statement
+
+
+def eval_bool(node, leaf) -> ColumnElement[bool]:
+    """and / or / not / brackets over leaf comparisons. Used for the event
+    filter (leaf = one filter) and for `| where` after stats."""
+    kind = node.data.removeprefix("h_")
+    if kind == "not_expr":
+        # children: [NOT token, <nested not_expr or atom>]
+        return sql_not(eval_bool(node.children[1], leaf))
+    if kind == "atom":
+        # Brackets: the children include the "(" and ")" tokens.
+        return eval_bool(next(c for c in node.children if isinstance(c, lark.Tree)), leaf)
+    if kind in ("and_expr", "or_expr"):
+        # children alternate: expr, AND/OR token, expr, ...
+        result = eval_bool(node.children[0], leaf)
+        for op_token, right in zip(node.children[1::2], node.children[2::2]):
+            combine = and_ if cast(lark.Token, op_token).type == "AND" else or_
+            result = combine(result, eval_bool(right, leaf))
+        return result
+    return leaf(node)
 
 
 def _eval(node) -> ColumnElement[bool]:
-    """Recursively turns a tree node (filter, and/or chain, not, brackets) into SQL."""
-    if node.data == "filter":
-        return _handle_filter(node)
-
-    if node.data == "not_expr":
-        # children: [NOT token, <nested not_expr or atom>]
-        return sql_not(_eval(node.children[1]))
-
-    if node.data == "atom":
-        # Brackets: the children include the "(" and ")" tokens.
-        return _eval(next(c for c in node.children if isinstance(c, lark.Tree)))
-
-    if node.data in ("and_expr", "or_expr"):
-        # children alternate: expr, AND/OR token, expr, ...
-        result = _eval(node.children[0])
-        for op_token, right in zip(node.children[1::2], node.children[2::2]):
-            combine = and_ if cast(lark.Token, op_token).type == "AND" else or_
-            result = combine(result, _eval(right))
-        return result
-
-    raise ValueError("Unexpected node type: %s" % node.data)
+    """Turns an event filter tree node into SQL."""
+    return eval_bool(node, _handle_filter)
 
 
 # Values ---------------------------------------------------------------------
@@ -142,6 +212,10 @@ def _unescape(quoted: str) -> str:
     r"""Strips the quotes and resolves \" and \\. Any other backslash is kept
     as typed, so Windows paths like "C:\Windows" work without doubling."""
     return re.sub(r'\\(["\\])', r"\1", quoted[1:-1])
+
+
+def parse_value(value_node: lark.Tree):
+    return _parse_value(value_node)
 
 
 def _parse_value(value_node: lark.Tree):

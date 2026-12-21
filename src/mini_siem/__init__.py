@@ -14,10 +14,12 @@ from mini_siem.models import (
     Source,
     SourceCreate,
     SourceUpdate,
+    StatsPage,
     create_database,
 )
 from mini_siem.paging import Cursor, Limit, Offset, paginate
-from mini_siem.parser import QueryError, generate_event_sql_query, parser
+from mini_siem import stats
+from mini_siem.parser import QueryError, compile_query
 from mini_siem.security import require_api_key
 
 
@@ -151,8 +153,13 @@ def get_events(
     dependencies=USER_REQUIRED,
     tags=["event"],
     summary="Search events by query",
-    response_description="One page of matching events, newest first",
-    response_model=EventPage,
+    description=(
+        "A filter returns events (EventPage), newest first. A query with a "
+        "`| stats` stage returns grouped rows (StatsPage) instead; those are "
+        "paged with offset only. Syntax: docs/query-syntax.md."
+    ),
+    response_description="One page of matching events, or of stats rows",
+    response_model=EventPage | StatsPage,
     responses={400: {"description": "The query is invalid"}},
 )
 def search_events(
@@ -163,7 +170,8 @@ def search_events(
     session: Session = Depends(get_session),
 ):
     try:
-        sql_query = generate_event_sql_query(parser.parse(query))
+        compiled = compile_query(query)
+        plan = stats.build(compiled) if compiled.is_stats else None
     except lark.exceptions.UnexpectedInput as exc:
         raise HTTPException(
             status_code=400,
@@ -171,7 +179,11 @@ def search_events(
         ) from exc
     except QueryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return paginate(session, sql_query, limit, offset, cursor)
+    if plan is None:
+        return paginate(session, compiled.events(), limit, offset, cursor)
+    if cursor is not None:
+        raise HTTPException(status_code=400, detail="Stats results are paged with offset, not cursor.")
+    return stats.run(session, plan, limit, offset)
 
 
 @app.get(
