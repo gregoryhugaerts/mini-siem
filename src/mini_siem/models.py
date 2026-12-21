@@ -15,6 +15,7 @@ The database schema is defined using SQLModel, and the `create_database` functio
 from datetime import datetime, timezone
 from enum import Enum
 
+from pydantic import field_validator
 from sqlalchemy import JSON, TIMESTAMP, Column
 from sqlmodel import Field, SQLModel, create_engine
 
@@ -46,12 +47,42 @@ class Status(Enum):
     RESOLVED = "resolved"
 
 
+def to_utc_naive(value: datetime) -> datetime:
+    """Converts a datetime to UTC without timezone info, for storing and comparing.
+
+    Event timestamps are stored as UTC without an offset, because the SQLite
+    column can't hold one: an aware datetime written as-is would silently lose
+    its offset, so 12:00+02:00 would be stored as 12:00 instead of 10:00 UTC.
+    Values without timezone info are taken to be UTC already.
+    """
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+class EventCreate(SQLModel):
+    """Request body for one event.
+
+    timestamp accepts ISO-8601 strings (with or without an offset; no offset
+    means UTC) or Unix epoch seconds. It's converted to UTC before storing.
+    """
+
+    timestamp: datetime | None = None
+    source: int
+    data: dict
+
+    @field_validator("timestamp")
+    @classmethod
+    def _timestamp_to_utc(cls, value: datetime | None) -> datetime | None:
+        return None if value is None else to_utc_naive(value)
+
+
 class Event(SQLModel, table=True):
     """Represents an event that occurred in the system.
 
     Attributes:
     id (int | None): Unique identifier for the event (primary key).
-    timestamp (datetime): Timestamp when the event occurred.
+    timestamp (datetime): When the event occurred, in UTC.
     source_type (int): Foreign key referencing the source of the event.
     data (dict): Additional data associated with the event stored as JSON.
 

@@ -35,6 +35,13 @@ def ids(session, query):
         ('timestamp > "2024-03-01"', [2]),
         ('timestamp < "2024-03-01T00:00:00"', [1]),
         ("timestamp > 1709251200", [2]),  # 2024-03-01T00:00:00Z
+        # offsets in queries are converted to UTC, like stored timestamps:
+        # event 1 is at 2024-01-01T12:00:00 UTC
+        ('timestamp = "2024-01-01T14:00:00+02:00"', [1]),
+        ('timestamp = "2024-01-01T12:00:00Z"', [1]),
+        # these would match differently if the offset were ignored:
+        ('timestamp < "2024-01-01T13:30:00+02:00"', []),  # 11:30 UTC
+        ('timestamp > "2024-01-01T07:30:00-05:00"', [2]),  # 12:30 UTC
         # missing JSON key matches nothing rather than erroring
         ('data.nope = "x"', []),
     ],

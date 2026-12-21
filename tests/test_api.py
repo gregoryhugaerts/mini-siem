@@ -1,3 +1,6 @@
+import pytest
+
+
 def test_create_and_get_source(client):
     resp = client.post("/sources", json={"name": "suricata", "type": "ids"})
     assert resp.status_code == 201
@@ -98,3 +101,61 @@ def test_limit_bounds_are_enforced(client):
     assert client.get("/events", params={"limit": 0}).status_code == 422
     assert client.get("/events", params={"limit": 1001}).status_code == 422
     assert client.get("/events", params={"offset": -1}).status_code == 422
+
+
+# Event timestamps ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sent", "stored"),
+    [
+        ("2024-01-01T12:00:00", "2024-01-01T12:00:00"),  # no offset: taken as UTC
+        ("2024-01-01T12:00:00Z", "2024-01-01T12:00:00"),
+        ("2024-01-01T12:00:00+02:00", "2024-01-01T10:00:00"),
+        ("2024-01-01T12:00:00-05:00", "2024-01-01T17:00:00"),
+        ("2024-01-01T00:30:00+01:00", "2023-12-31T23:30:00"),  # crosses midnight
+        ("2024-01-01T12:00:00.123456+0000", "2024-01-01T12:00:00.123456"),  # Suricata
+        ("2024-01-01 12:00:00", "2024-01-01T12:00:00"),
+        (1704110400, "2024-01-01T12:00:00"),  # epoch seconds
+        ("2024-01-01", "2024-01-01T00:00:00"),
+        (None, None),
+    ],
+)
+def test_event_timestamps_are_stored_in_utc(client, sent, stored):
+    client.post("/sources", json={"name": "s", "type": "t"})
+    resp = client.post("/events", json={"timestamp": sent, "source": 1, "data": {}})
+    assert resp.status_code == 201
+    assert client.get("/events").json()["items"][0]["timestamp"] == stored
+
+
+def test_timestamp_can_be_left_out(client):
+    client.post("/sources", json={"name": "s", "type": "t"})
+    assert client.post("/events", json={"source": 1, "data": {}}).status_code == 201
+
+
+@pytest.mark.parametrize(
+    ("event", "field"),
+    [
+        ({"timestamp": "not a date", "source": 1, "data": {}}, "timestamp"),
+        ({"timestamp": "2024-13-01", "source": 1, "data": {}}, "timestamp"),
+        ({"source": "one", "data": {}}, "source"),
+        ({"data": {}}, "source"),
+        ({"source": 1}, "data"),
+        ({"source": 1, "data": "text"}, "data"),
+    ],
+)
+def test_invalid_events_get_a_422_naming_the_field(client, event, field):
+    resp = client.post("/events", json=event)
+    assert resp.status_code == 422
+    assert any(field in error["loc"] for error in resp.json()["detail"])
+
+
+def test_one_bad_event_rejects_the_whole_batch(client):
+    client.post("/sources", json={"name": "s", "type": "t"})
+    good = {"timestamp": "2024-01-01T00:00:00Z", "source": 1, "data": {}}
+    bad = {"timestamp": "nope", "source": 1, "data": {}}
+    resp = client.post("/events", json=[good, bad, good])
+    assert resp.status_code == 422
+    # The error points at the second event in the list.
+    assert any(1 in error["loc"] for error in resp.json()["detail"])
+    assert client.get("/events").json()["total"] == 0

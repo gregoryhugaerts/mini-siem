@@ -1,5 +1,4 @@
 from contextlib import asynccontextmanager
-from typing import cast
 
 import lark
 from fastapi import Depends, FastAPI, HTTPException, Query
@@ -11,6 +10,7 @@ from mini_siem.auth import current_user
 from mini_siem.db import get_session
 from mini_siem.models import (
     Event,
+    EventCreate,
     EventPage,
     Source,
     SourceCreate,
@@ -109,19 +109,22 @@ def update_source(
     "/events",
     tags=["event"],
     summary="Add a new event or a list of events",
+    description=(
+        "Timestamps may be ISO-8601 strings (an offset is optional; none means UTC) "
+        "or Unix epoch seconds, and are stored in UTC. If any event in a list is "
+        "invalid, none are stored and the 422 response says which one."
+    ),
     response_description="Number of events stored",
     response_model=dict[str, int],
     status_code=201,
 )
 def add_event(
-    events: Event | list[Event],
+    events: EventCreate | list[EventCreate],
     session: Session = Depends(get_session),
 ):
     if not isinstance(events, list):
-        events = cast(list[Event], [events])
-    for event in events:
-        db_event = Event.model_validate(event)
-        session.add(db_event)
+        events = [events]
+    session.add_all(Event.model_validate(event) for event in events)
     session.commit()
     return {"created": len(events)}
 

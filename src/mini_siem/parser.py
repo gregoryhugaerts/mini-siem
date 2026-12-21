@@ -45,7 +45,7 @@ from sqlalchemy import ColumnElement, not_ as sql_not
 from sqlmodel import and_, or_, select
 from sqlmodel.sql._expression_select_cls import SelectOfScalar
 
-from mini_siem.models import Event
+from mini_siem.models import Event, to_utc_naive
 
 query_grammar = r"""
     start: query
@@ -250,7 +250,8 @@ def _timestamp_value(value):
     if isinstance(value, (int, float)):
         return datetime.fromtimestamp(value, tz=timezone.utc).replace(tzinfo=None)
     try:
-        return datetime.fromisoformat(value)
+        # Stored timestamps are UTC, so an offset in the query is converted too.
+        return to_utc_naive(datetime.fromisoformat(value))
     except ValueError as exc:
         raise QueryError("Invalid timestamp %r; use ISO-8601 or epoch seconds" % value) from exc
 
