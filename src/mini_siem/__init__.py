@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 from contextlib import asynccontextmanager
 
 import lark
@@ -16,9 +18,10 @@ from mini_siem.models import (
     SourceUpdate,
     StatsPage,
     create_database,
+    engine,
 )
 from mini_siem.paging import Cursor, Limit, Offset, paginate
-from mini_siem import stats
+from mini_siem import rules_api, scheduler, stats
 from mini_siem.parser import QueryError, compile_query
 from mini_siem.security import require_api_key
 
@@ -26,7 +29,14 @@ from mini_siem.security import require_api_key
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     create_database()
+    task = None
+    if scheduler.enabled():
+        task = asyncio.create_task(scheduler.run_forever(engine))
     yield
+    if task is not None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 # Every endpoint needs the X-API-Key header (see mini_siem.security). Those
@@ -35,6 +45,7 @@ async def lifespan(app: FastAPI):
 # collectors and scripts can send events.
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(require_api_key)])
 app.include_router(auth.router)
+app.include_router(rules_api.router)
 
 USER_REQUIRED = [Depends(current_user)]
 

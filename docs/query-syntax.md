@@ -10,7 +10,8 @@ data.src_ip = "203.0.113.66" and (data.outcome = "success" or data.alert.severit
 A query is one or more **comparisons** (`field operator value`), combined
 with `and`, `or` and `not`. Results come back newest first, one page at a
 time. An empty query lists every event. Add `| stats` to count and group
-instead (see [Counting and grouping](#counting-and-grouping-stats)).
+instead (see [Counting and grouping](#counting-and-grouping-stats)). Saved
+as a [rule](rules.md), a query raises alerts on its own.
 
 ## Fields
 

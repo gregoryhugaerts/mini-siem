@@ -18,6 +18,12 @@ Events are searched with a small query language, for example
 `data.src_ip = "10.0.0.5" and data.alert.severity <= 2`. See
 [docs/query-syntax.md](docs/query-syntax.md) for the full syntax.
 
+**Rules and alerts**
+
+A rule is a saved query that the backend runs on a schedule; when it
+matches, it raises an alert to acknowledge and close. Rules can be tried
+against stored events before they're saved. See [docs/rules.md](docs/rules.md).
+
 **Running**
 
 Every request needs an `X-API-Key` header matching `MINI_SIEM_API_KEY`. Without it set, the API refuses all requests.

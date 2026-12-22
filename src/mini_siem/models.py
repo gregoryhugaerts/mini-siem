@@ -1,23 +1,20 @@
-"""This module defines the data models and database schema for an event-driven system.
+"""Data models and database tables.
 
-It includes the following components:
-
-* An `Action` enum representing possible actions that can be taken in response to an event.
-* An `Event` model representing an event that occurred in the system.
-* A `Source` model representing a source of events in the system.
-* An `Alert` model representing an alert triggered by a rule.
-* A `Rule` model representing a rule that triggers alerts based on events.
-* A `create_database` function that creates a SQLite database with the specified file name and constructs the database engine.
-
-The database schema is defined using SQLModel, and the `create_database` function creates all tables in the database based on the SQLModel metadata.
+* Events and their sources (`Event`, `Source`), with request and page models.
+* Users and login tokens (`User`, `AuthToken`).
+* Detection rules and the alerts they raise (`Rule`, `Alert`, see
+  mini_siem.rules), with backtest request and result models.
+* `create_database()` creates missing tables (and sets aside the unused
+  rule/alert tables of earlier versions).
 """
 
+import re
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
 from pydantic import field_validator
-from sqlalchemy import JSON, TIMESTAMP, Column
+from sqlalchemy import JSON, TIMESTAMP, Column, inspect, text
 from sqlmodel import Field, SQLModel, create_engine
 
 # Registers the SQL functions the query parser uses on every SQLite connection.
@@ -32,23 +29,17 @@ _sqlite_url = f"sqlite:///{_sqlite_file_name}"
 engine = create_engine(_sqlite_url, echo=True)
 
 
-class Action(Enum):
-    """Enum representing possible actions that can be taken in response to an event.
-
-    Attributes:
-    ALERT (str): Send an alert.
-    RUN_SCRIPT (str): Run a script.
-
-    """
-
-    ALERT = "alert"
-    RUN_SCRIPT = "run script"
+class Severity(str, Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"
 
 
-class Status(Enum):
+class AlertStatus(str, Enum):
     OPEN = "open"
+    ACKNOWLEDGED = "acknowledged"
     CLOSED = "closed"
-    RESOLVED = "resolved"
 
 
 def to_utc_naive(value: datetime) -> datetime:
@@ -172,46 +163,178 @@ class StatsPage(SQLModel):
     offset: int
 
 
-class Alert(SQLModel, table=True):
-    """Represents an alert triggered by a rule.
+DURATION_PATTERN = r"^\d+[smhdw]$"
+_DURATION_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
-    Attributes:
-    id (int | None): Unique identifier for the alert (primary key).
-    timestamp (datetime): Timestamp when the alert was triggered.
-    rule_id (int): Foreign key referencing the rule that triggered the alert.
-    event_id (int): Foreign key referencing the event that triggered the alert.
-    status (Literal["open", "closed", "resolved"]): Status of the alert.
-    description (str): Description of the alert.
 
-    """
-
-    id: int | None = Field(primary_key=True, default=None)
-    timestamp: datetime | None = Field(sa_column=Column(TIMESTAMP))
-    rule_id: int = Field(foreign_key="rule.id")
-    event_id: int = Field(foreign_key="event.id")
-    status: Status
-    description: str
+def duration_seconds(duration: str) -> int:
+    """'5m' -> 300. Units: s, m, h, d, w."""
+    return int(duration[:-1]) * _DURATION_SECONDS[duration[-1]]
 
 
 class Rule(SQLModel, table=True):
-    """Represents a rule that triggers alerts based on events.
+    """A saved query that runs on a schedule and raises alerts.
 
     Attributes:
-    id (int | None): Unique identifier for the rule (primary key).
-    name (str): Name of the rule.
-    description (str): Description of the rule.
-    condition (str): Condition that triggers the rule.
-    action (list[Action]): Action to take when the rule is triggered.
-    enabled (bool): Whether the rule is enabled.
-
+    name (str): Unique name, shown on its alerts.
+    description (str): What it detects and how to respond.
+    query (str): A filter, or a filter with `| stats` (docs/rules.md).
+    severity (Severity): Copied to its alerts.
+    interval (str): How often it runs, e.g. "5m".
+    window (str | None): For stats rules, how far back each run looks
+        (default: the interval). Filter rules look at events that arrived
+        since the previous run instead.
+    enabled (bool): Disabled rules don't run.
+    last_run_at, last_error: The latest run, and its error if it failed.
+    last_event_id (int): Filter rules: the newest event id already looked
+        at. Starts at the newest event when the rule is created, so a new
+        rule only alerts on new events (use a backtest for the history).
     """
 
     id: int | None = Field(primary_key=True, default=None)
+    name: str = Field(unique=True, index=True)
+    description: str = ""
+    query: str
+    severity: Severity = Severity.MEDIUM
+    interval: str = "5m"
+    window: str | None = None
+    enabled: bool = True
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    created_by: str | None = None
+    last_run_at: datetime | None = Field(default=None, sa_column=Column(TIMESTAMP))
+    last_error: str | None = None
+    last_event_id: int = 0
+
+
+def _check_duration(value: str | None) -> str | None:
+    if value is not None and not re.fullmatch(DURATION_PATTERN, value):
+        raise ValueError("use a number and a unit (s, m, h, d or w), e.g. 5m")
+    if value is not None and duration_seconds(value) <= 0:
+        raise ValueError("must be longer than 0")
+    return value
+
+
+class _Durations(SQLModel):
+    @field_validator("interval", "window", check_fields=False)
+    @classmethod
+    def _durations(cls, value):
+        return _check_duration(value)
+
+
+class RuleCreate(_Durations):
+    name: str = Field(min_length=1, max_length=200)
+    description: str = ""
+    query: str = Field(min_length=1)
+    severity: Severity = Severity.MEDIUM
+    interval: str = "5m"
+    window: str | None = None
+    enabled: bool = True
+
+
+class RuleUpdate(_Durations):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = None
+    query: str | None = Field(default=None, min_length=1)
+    severity: Severity | None = None
+    interval: str | None = None
+    window: str | None = None
+    enabled: bool | None = None
+
+
+class RulePublic(SQLModel):
+    id: int
     name: str
     description: str
-    condition: str
-    action: list[Action] = Field(sa_column=Column(JSON))
+    query: str
+    severity: Severity
+    interval: str
+    window: str | None
     enabled: bool
+    created_at: datetime
+    created_by: str | None
+    last_run_at: datetime | None
+    last_error: str | None
+    open_alerts: int = 0
+
+
+class Alert(SQLModel, table=True):
+    """Raised by a rule run: matching events (filter rules) or one result
+    row (stats rules).
+
+    Attributes:
+    rule_id (int): The rule that raised it (its alerts go when it's deleted).
+    created_at (datetime): When it was raised (UTC).
+    status (AlertStatus): open, acknowledged or closed.
+    severity (Severity): The rule's severity at the time.
+    title (str): The rule's name at the time.
+    summary (str): What matched, e.g. "8 events" or the row's values.
+    count (int): How many events it covers.
+    row (dict | None): The stats row, for stats rules.
+    query (str | None): Lists the events behind the alert.
+    key (str): What repeats are recognised by (stats: the row's groups).
+    window_start, window_end: The time range the run looked at.
+    updated_at, updated_by, note: The latest status change.
+    """
+
+    id: int | None = Field(primary_key=True, default=None)
+    rule_id: int = Field(foreign_key="rule.id", index=True)
+    created_at: datetime = Field(sa_column=Column(TIMESTAMP, index=True))
+    status: AlertStatus = Field(default=AlertStatus.OPEN, index=True)
+    severity: Severity
+    title: str
+    summary: str
+    count: int
+    row: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON))
+    query: str | None = None
+    key: str = ""
+    window_start: datetime | None = Field(default=None, sa_column=Column(TIMESTAMP))
+    window_end: datetime | None = Field(default=None, sa_column=Column(TIMESTAMP))
+    updated_at: datetime | None = Field(default=None, sa_column=Column(TIMESTAMP))
+    updated_by: str | None = None
+    note: str | None = None
+
+
+class AlertUpdate(SQLModel):
+    status: AlertStatus
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class AlertPage(SQLModel):
+    items: list[Alert]
+    total: int
+    limit: int
+    offset: int
+
+
+class BacktestRequest(_Durations):
+    """A rule to try against stored events: a saved rule's settings or new ones."""
+
+    query: str = Field(min_length=1)
+    interval: str = "5m"
+    window: str | None = None
+    since: datetime | None = None
+    until: datetime | None = None
+
+    @field_validator("since", "until")
+    @classmethod
+    def _utc(cls, value: datetime | None) -> datetime | None:
+        return None if value is None else to_utc_naive(value)
+
+
+class BacktestAlert(SQLModel):
+    at: datetime
+    summary: str
+    count: int
+    query: str | None
+
+
+class BacktestResult(SQLModel):
+    since: datetime | None
+    until: datetime | None
+    runs: int
+    alerts: int
+    events: int
+    first: list[BacktestAlert]
 
 
 class User(SQLModel, table=True):
@@ -277,6 +400,25 @@ class LoginResponse(SQLModel):
     expires_at: datetime
 
 
-def create_database():
-    # Create all tables in the database based on the SQLModel metadata
+def _set_aside_old_rule_tables(connection) -> None:
+    """Before rules worked, `rule` and `alert` tables with another layout
+    were created (and never used). Rename them out of the way, keeping any
+    rows, so the current tables can be created."""
+    inspector = inspect(connection)
+    tables = inspector.get_table_names()
+    if "rule" not in tables:
+        return
+    if "condition" not in {c["name"] for c in inspector.get_columns("rule")}:
+        return  # already the current layout
+    for table in ("alert", "rule"):  # alert first: it refers to rule
+        if table in tables:
+            old = table + "_unused_v0"
+            connection.execute(text(f'DROP TABLE IF EXISTS "{old}"'))
+            connection.execute(text(f'ALTER TABLE "{table}" RENAME TO "{old}"'))
+
+
+def create_database(engine=engine):
+    """Creates the tables that don't exist yet."""
+    with engine.begin() as connection:
+        _set_aside_old_rule_tables(connection)
     SQLModel.metadata.create_all(engine)
