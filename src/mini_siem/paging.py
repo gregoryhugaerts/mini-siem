@@ -21,6 +21,8 @@ from datetime import datetime
 
 from fastapi import HTTPException, Query
 from sqlalchemy import ColumnElement
+from sqlalchemy.sql.expression import UnaryExpression
+from sqlalchemy.sql.operators import custom_op
 from sqlmodel import Session, and_, func, or_, select
 from sqlmodel.sql._expression_select_cls import SelectOfScalar
 
@@ -35,6 +37,12 @@ Cursor = Query(
 )
 
 _ORDER = (Event.timestamp.desc().nulls_last(), Event.id.desc())
+
+# With only a few matches, finding them first and then sorting is faster than
+# walking through all events from the newest and testing each. The + stops
+# SQLite from doing the latter; it doesn't change the order.
+FEW_MATCHES = 1000
+_ORDER_FEW = (UnaryExpression(Event.timestamp, operator=custom_op("+")).desc().nulls_last(), Event.id.desc())
 
 
 def encode_cursor(event: Event) -> str:
@@ -83,7 +91,8 @@ def paginate(
     if cursor is not None:
         page = page.where(_after(*_decode_cursor(cursor)))
     # One extra row tells whether there's a next page.
-    rows = list(session.exec(page.order_by(*_ORDER).limit(limit + 1).offset(offset)).all())
+    order = _ORDER_FEW if total <= FEW_MATCHES else _ORDER
+    rows = list(session.exec(page.order_by(*order).limit(limit + 1).offset(offset)).all())
     items = rows[:limit]
     return EventPage(
         items=items,

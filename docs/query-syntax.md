@@ -227,14 +227,21 @@ timestamp > now-1d | stats count by source span 1h
 
 Some comparisons use an index, so they stay fast with many events:
 `timestamp`, `source`, `id`, and `=` or `in` with a list on `data.EventID`,
-`data.IpAddress`, `data.TargetUserName`, `data.client`, `data.host` and
-`data.src_ip`. One of them combined with `and` is enough to speed up the whole
-query. Without one, a search reads every event; that goes for other fields and
-for `~`, `endswith`, `not`, `!=` and IP networks too. Adding a time range
-such as `timestamp > now-1d` always helps.
+`data.IpAddress`, `data.TargetUserName`, `data.client`, `data.dst`,
+`data.host`, `data.src` and `data.src_ip`. One of them combined with `and` is
+enough to speed up the whole query. An IP network on one of the address fields
+is faster too, the more so the fewer events are inside it.
+
+`~`, `startswith` and `endswith` are fast on `data.CommandLine`, `data.Image`,
+`data.ParentImage`, `data.NewProcessName` and `data.ParentProcessName`, with a
+text of at least three characters.
+
+Other searches read every event: other fields, `not` and `!=`. Adding a time
+range such as `timestamp > now-1d` always helps.
 
 To index another field, add it to `INDEXED_NUMBERS` or `INDEXED_TEXT` in
-`mini_siem/models.py`. The index is created at the next start.
+`mini_siem/models.py`, or for `~` to `TEXT_FIELDS` in
+`mini_siem/textindex.py`. The index is created at the next start.
 
 ## Missing fields
 

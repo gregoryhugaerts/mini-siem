@@ -23,12 +23,13 @@ from functools import partial
 from typing import cast
 
 import lark
-from sqlalchemy import ColumnElement, String, false, func, not_ as sql_not
+from sqlalchemy import ColumnElement, String, false, func, not_ as sql_not, true
 from sqlmodel import and_, or_, select
 from sqlmodel.sql._expression_select_cls import SelectOfScalar
 
 from mini_siem.models import INDEXED_NUMBERS, Event, Source, json_number, json_value, to_utc_naive
 from mini_siem.sqlfuncs import mini_num
+from mini_siem.textindex import ids_containing
 
 query_grammar = r"""
     start: query? stage*
@@ -151,9 +152,13 @@ class CompiledQuery:
         return statement if self.where is None else statement.where(self.where)
 
 
-def compile_query(text: str) -> CompiledQuery:
+def compile_query(text: str, text_index: bool = True) -> CompiledQuery:
     """Parses a query. Raises lark.exceptions.UnexpectedInput for syntax
-    errors and QueryError for values that don't fit."""
+    errors and QueryError for values that don't fit.
+
+    text_index=False is for queries over a short time window: the text index
+    first collects the matching events of all time, which takes longer than
+    reading the window."""
     tree = parser.parse(text)
     filter_node = next(
         (c for c in tree.children if isinstance(c, lark.Tree) and not c.data.endswith("_stage")),
@@ -162,7 +167,7 @@ def compile_query(text: str) -> CompiledQuery:
     stages = [c for c in tree.children if isinstance(c, lark.Tree) and c.data.endswith("_stage")]
     where = filter_text = None
     if filter_node is not None:
-        where = _eval(filter_node)
+        where = _eval(filter_node, text_index)
         filter_text = text[filter_node.meta.start_pos : filter_node.meta.end_pos]
     return CompiledQuery(where, filter_text, stages)
 
@@ -204,9 +209,9 @@ def eval_bool(node, leaf, leaf_in_not=None) -> ColumnElement[bool]:
     return leaf(node)
 
 
-def _eval(node) -> ColumnElement[bool]:
+def _eval(node, text_index: bool = True) -> ColumnElement[bool]:
     """Turns an event filter tree node into SQL."""
-    return eval_bool(node, _handle_filter, partial(_handle_filter, narrow=False))
+    return eval_bool(node, partial(_handle_filter, text_index=text_index), partial(_handle_filter, narrow=False))
 
 
 # Values ---------------------------------------------------------------------
@@ -269,11 +274,11 @@ def _describe(value) -> str:
 # Comparisons ----------------------------------------------------------------
 
 
-def _handle_filter(filter: lark.Tree, narrow: bool = True) -> ColumnElement[bool]:
-    """One comparison as SQL. narrow=False leaves out the extra condition that
-    lets number searches use an index. Negations need that: where the exact
-    comparison gives NULL (text that isn't a number), the extra condition
-    makes it false, which `not` would turn into a match."""
+def _handle_filter(filter: lark.Tree, narrow: bool = True, text_index: bool = True) -> ColumnElement[bool]:
+    """One comparison as SQL. narrow=False leaves out the extra conditions
+    that let a search use an index. Negations need that: where the exact
+    comparison gives NULL (a missing field, or text that isn't a number), an
+    extra condition can make it false, which `not` would turn into a match."""
     target = filter.children[0]
     cmp: str = cast(lark.Token, filter.children[1].children[0]).value
     value = _parse_value(filter.children[2])
@@ -287,10 +292,10 @@ def _handle_filter(filter: lark.Tree, narrow: bool = True) -> ColumnElement[bool
     # event doesn't have never matches either way (SQL NULL), see the docs.
     if cmp in _NEGATED:
         return sql_not(_compare(target, _NEGATED[cmp], value, narrow=False))
-    return _compare(target, cmp, value, narrow)
+    return _compare(target, cmp, value, narrow, text_index)
 
 
-def _compare(target: lark.Tree, cmp: str, value, narrow: bool) -> ColumnElement[bool]:
+def _compare(target: lark.Tree, cmp: str, value, narrow: bool, text_index: bool = True) -> ColumnElement[bool]:
     if target.data == "nested_attr":
         # children: ["data" token, "." token, key tree, "." token, key tree, ...]
         path = [
@@ -300,7 +305,7 @@ def _compare(target: lark.Tree, cmp: str, value, narrow: bool) -> ColumnElement[
         ]
         if not path:
             raise QueryError("Query a field inside data, e.g. data.src_ip")
-        return _compare_data(path, cmp, value, narrow)
+        return _compare_data(path, cmp, value, narrow, text_index)
 
     name = cast(lark.Token, target.children[0]).value
     if name == "timestamp":
@@ -388,7 +393,25 @@ def _compare_timestamp(cmp: str, value) -> ColumnElement[bool]:
     return _ORDERING[cmp](Event.timestamp, moment)
 
 
-def _compare_data(path: list[str], cmp: str, value, narrow: bool) -> ColumnElement[bool]:
+def _may_be_in(text, network: ipaddress.IPv4Network) -> ColumnElement[bool]:
+    """Compares only the start of the address, which can use an index: for
+    10.30.1.0/24 (and /25 up to /31), addresses that start with "10.30.1.".
+    True for every address in the network, and for some outside it."""
+    octets = str(network.network_address).split(".")[: network.prefixlen // 8]
+    if not octets:
+        return true()
+    if len(octets) == 4:
+        starts = text == ".".join(octets)
+    else:
+        prefix = ".".join(octets)
+        starts = and_(text >= prefix + ".", text < prefix + "/")  # "/" comes right after "."
+    # mini_ip_in ignores spaces around an address; those sort before "!".
+    return or_(starts, text < "!")
+
+
+def _compare_data(
+    path: list[str], cmp: str, value, narrow: bool, text_index: bool
+) -> ColumnElement[bool]:
     text = json_value(path, String)
     number = func.mini_num(json_value(path))
 
@@ -402,7 +425,9 @@ def _compare_data(path: list[str], cmp: str, value, narrow: bool) -> ColumnEleme
         raise QueryError("Relative times like now-15m only work with `timestamp`")
 
     if cmp in _TEXT_MATCH:
-        return _text_match(text, cmp, value)
+        exact = _text_match(text, cmp, value)
+        found = ids_containing(path[0], value) if narrow and text_index and len(path) == 1 else None
+        return exact if found is None else and_(Event.id.in_(found), exact)
 
     if cmp in _ORDERING:
         if isinstance(value, Network):
@@ -417,7 +442,8 @@ def _compare_data(path: list[str], cmp: str, value, narrow: bool) -> ColumnEleme
     terms = []
     for v in _values(value):
         if isinstance(v, Network):
-            terms.append(func.mini_ip_in(text, str(v)) == 1)
+            exact = func.mini_ip_in(text, str(v)) == 1
+            terms.append(and_(_may_be_in(text, v.network), exact) if narrow else exact)
         elif _is_number(v):
             # 4625 matches the number 4625 and the text "4625".
             terms.append(equals_number(v))

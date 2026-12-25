@@ -70,7 +70,14 @@ def test_an_indexed_field_also_narrows_by_time(session):
         assert "ix_event_data_EventID (<expr>=? AND timestamp>? AND timestamp<?)" in plan
 
 
-def test_newest_first_needs_no_sort(session):
+def test_few_matches_are_found_first_and_then_sorted(session):
+    page = search_plans(session, "data.n = 1")[-1]
+    assert "ix_event_timestamp" not in page
+    assert "TEMP B-TREE" in page
+
+
+def test_many_matches_need_no_sort(session, monkeypatch):
+    monkeypatch.setattr("mini_siem.paging.FEW_MATCHES", -1)
     page = search_plans(session, "")[-1]
     assert "ix_event_timestamp" in page
     assert "TEMP B-TREE" not in page
@@ -168,3 +175,25 @@ def test_backtest_runs_do_not_scan_all_events(session):
 
 def test_sql_is_not_logged():
     assert not models.engine.echo
+
+
+@pytest.mark.parametrize("matches", [5, 1005])
+def test_small_and_large_results_page_in_the_same_order(session, matches):
+    # Small results are sorted, large ones read in time order from the index.
+    for i in range(matches):
+        moment = None if i % 5 == 0 else T0 + timedelta(minutes=i * 7 % 50)
+        session.add(Event(source=1, timestamp=moment, data={"n": 1}))
+    session.commit()
+    expected = sorted(
+        session.exec(select(Event)).all(), key=lambda e: (e.timestamp or datetime.min, e.id), reverse=True
+    )
+    statement = compile_query("data.n = 1").events()
+    seen, cursor = [], None
+    while True:
+        page = paginate(session, statement, 400 if matches > 5 else 2, cursor=cursor)
+        assert page.total == matches
+        seen += [e.id for e in page.items]
+        cursor = page.next_cursor
+        if cursor is None:
+            break
+    assert seen == [e.id for e in expected]

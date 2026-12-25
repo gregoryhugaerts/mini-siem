@@ -57,7 +57,7 @@ class Found:
 
 def check(query: str) -> CompiledQuery:
     """Compiles a rule query, raising QueryError or a lark syntax error."""
-    compiled = compile_query(query)
+    compiled = compile_query(query, text_index=False)
     if compiled.is_stats:
         stats.build(compiled)  # checks the pipeline too
     return compiled
@@ -123,7 +123,7 @@ def _stats_found(session: Session, compiled: CompiledQuery, start: datetime, end
         key = json.dumps(groups, default=_format, sort_keys=True)
         if query is not None:
             count = session.exec(
-                select(func.count()).select_from(compile_query(query).events().subquery())
+                select(func.count()).select_from(compile_query(query, text_index=False).events().subquery())
             ).one()
         else:
             count = 0

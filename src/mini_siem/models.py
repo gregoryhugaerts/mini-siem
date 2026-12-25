@@ -5,7 +5,7 @@
 * Detection rules and the alerts they raise (`Rule`, `Alert`, see
   mini_siem.rules), with backtest request and result models.
 * The indexes that keep searches and rules fast (`INDEXED_NUMBERS`,
-  `INDEXED_TEXT`).
+  `INDEXED_TEXT`; the text index is in mini_siem.textindex).
 * `create_database()` creates missing tables and indexes (and sets aside the
   unused rule/alert tables of earlier versions).
 """
@@ -16,12 +16,13 @@ from enum import Enum
 from typing import Any
 
 from pydantic import field_validator
-from sqlalchemy import JSON, REAL, TIMESTAMP, Column, Index, String, bindparam, cast, func, inspect, text
+from sqlalchemy import JSON, REAL, TIMESTAMP, Column, Index, String, bindparam, cast, event, func, inspect, text
 from sqlalchemy.schema import CreateIndex
 from sqlmodel import Field, SQLModel, create_engine
 
 # Registers the SQL functions the query parser uses on every SQLite connection.
 import mini_siem.sqlfuncs  # noqa: F401  isort: skip
+from mini_siem.textindex import create_text_index
 
 # Define the SQLite database file name
 _sqlite_file_name = "database.db"
@@ -93,7 +94,8 @@ class Event(SQLModel, table=True):
 
 # Indexes on events ------------------------------------------------------------
 
-# Fields inside data that get an index, for `=` and `in` searches. Every index
+# Fields inside data that get an index, for `=` and `in` searches (also with IP
+# networks). For `~`, see mini_siem.textindex. Every index
 # makes storing events a little slower, so only list fields that are searched
 # often and narrow things down. INDEXED_NUMBERS are compared with numbers
 # (stored as a number or as text), INDEXED_TEXT with text.
@@ -101,7 +103,7 @@ class Event(SQLModel, table=True):
 # Existing databases get new entries at the next start. An index is recognised
 # by its name, so when changing what one contains, also rename it.
 INDEXED_NUMBERS = ("EventID",)
-INDEXED_TEXT = ("IpAddress", "TargetUserName", "client", "host", "src_ip")
+INDEXED_TEXT = ("IpAddress", "TargetUserName", "client", "dst", "host", "src", "src_ip")
 
 
 def json_value(path: list[str], type_=None):
@@ -146,6 +148,11 @@ def _event_indexes() -> list[Index]:
 
 
 EVENT_INDEXES = _event_indexes()
+
+
+@event.listens_for(Event.__table__, "after_create")
+def _text_index_with_new_table(_table, connection, **_kw):
+    create_text_index(connection)
 
 
 class Source(SQLModel, table=True):
@@ -485,3 +492,5 @@ def create_database(engine=engine):
     with engine.begin() as connection:
         for index in EVENT_INDEXES:
             connection.execute(CreateIndex(index, if_not_exists=True))
+    with engine.begin() as connection:
+        create_text_index(connection)
