@@ -30,6 +30,10 @@ def mini_num(value):
     if isinstance(value, (int, float)):
         return value
     if isinstance(value, str):
+        # Python also reads "4_625" and non-Latin digits; SQLite, whose
+        # conversion the number indexes use, doesn't.
+        if "_" in value or not value.isascii():
+            return None
         try:
             number = float(value)
         except ValueError:

@@ -223,6 +223,19 @@ data.EventID = 4624 | stats count, min(timestamp) as first, max(timestamp) as la
 timestamp > now-1d | stats count by source span 1h
 ```
 
+## Fast searches
+
+Some comparisons use an index, so they stay fast with many events:
+`timestamp`, `source`, `id`, and `=` or `in` with a list on `data.EventID`,
+`data.IpAddress`, `data.TargetUserName`, `data.client`, `data.host` and
+`data.src_ip`. One of them combined with `and` is enough to speed up the whole
+query. Without one, a search reads every event; that goes for other fields and
+for `~`, `endswith`, `not`, `!=` and IP networks too. Adding a time range
+such as `timestamp > now-1d` always helps.
+
+To index another field, add it to `INDEXED_NUMBERS` or `INDEXED_TEXT` in
+`mini_siem/models.py`. The index is created at the next start.
+
 ## Missing fields
 
 A comparison on a `data` field that an event doesn't have never matches

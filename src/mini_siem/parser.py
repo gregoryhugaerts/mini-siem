@@ -19,14 +19,16 @@ import operator
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import cast
 
 import lark
-from sqlalchemy import ColumnElement, false, func, not_ as sql_not
+from sqlalchemy import ColumnElement, String, false, func, not_ as sql_not
 from sqlmodel import and_, or_, select
 from sqlmodel.sql._expression_select_cls import SelectOfScalar
 
-from mini_siem.models import Event, Source, to_utc_naive
+from mini_siem.models import INDEXED_NUMBERS, Event, Source, json_number, json_value, to_utc_naive
+from mini_siem.sqlfuncs import mini_num
 
 query_grammar = r"""
     start: query? stage*
@@ -180,29 +182,31 @@ def generate_event_sql_query(tree: lark.Tree) -> SelectOfScalar:
     return statement
 
 
-def eval_bool(node, leaf) -> ColumnElement[bool]:
+def eval_bool(node, leaf, leaf_in_not=None) -> ColumnElement[bool]:
     """and / or / not / brackets over leaf comparisons. Used for the event
-    filter (leaf = one filter) and for `| where` after stats."""
+    filter (leaf = one filter) and for `| where` after stats. leaf_in_not
+    replaces leaf inside a `not`."""
+    leaf_in_not = leaf_in_not or leaf
     kind = node.data.removeprefix("h_")
     if kind == "not_expr":
         # children: [NOT token, <nested not_expr or atom>]
-        return sql_not(eval_bool(node.children[1], leaf))
+        return sql_not(eval_bool(node.children[1], leaf_in_not))
     if kind == "atom":
         # Brackets: the children include the "(" and ")" tokens.
-        return eval_bool(next(c for c in node.children if isinstance(c, lark.Tree)), leaf)
+        return eval_bool(next(c for c in node.children if isinstance(c, lark.Tree)), leaf, leaf_in_not)
     if kind in ("and_expr", "or_expr"):
         # children alternate: expr, AND/OR token, expr, ...
-        result = eval_bool(node.children[0], leaf)
+        result = eval_bool(node.children[0], leaf, leaf_in_not)
         for op_token, right in zip(node.children[1::2], node.children[2::2]):
             combine = and_ if cast(lark.Token, op_token).type == "AND" else or_
-            result = combine(result, eval_bool(right, leaf))
+            result = combine(result, eval_bool(right, leaf, leaf_in_not))
         return result
     return leaf(node)
 
 
 def _eval(node) -> ColumnElement[bool]:
     """Turns an event filter tree node into SQL."""
-    return eval_bool(node, _handle_filter)
+    return eval_bool(node, _handle_filter, partial(_handle_filter, narrow=False))
 
 
 # Values ---------------------------------------------------------------------
@@ -254,14 +258,6 @@ def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _as_number(text: str) -> float | None:
-    """The number a text value reads as, if any ("4625" -> 4625.0)."""
-    try:
-        return float(text)
-    except ValueError:
-        return None
-
-
 def _describe(value) -> str:
     if isinstance(value, RelativeTime):
         return "a relative time"
@@ -273,7 +269,11 @@ def _describe(value) -> str:
 # Comparisons ----------------------------------------------------------------
 
 
-def _handle_filter(filter: lark.Tree) -> ColumnElement[bool]:
+def _handle_filter(filter: lark.Tree, narrow: bool = True) -> ColumnElement[bool]:
+    """One comparison as SQL. narrow=False leaves out the extra condition that
+    lets number searches use an index. Negations need that: where the exact
+    comparison gives NULL (text that isn't a number), the extra condition
+    makes it false, which `not` would turn into a match."""
     target = filter.children[0]
     cmp: str = cast(lark.Token, filter.children[1].children[0]).value
     value = _parse_value(filter.children[2])
@@ -286,11 +286,11 @@ def _handle_filter(filter: lark.Tree) -> ColumnElement[bool]:
     # Negations are built from the positive comparison. Note that a field an
     # event doesn't have never matches either way (SQL NULL), see the docs.
     if cmp in _NEGATED:
-        return sql_not(_compare(target, _NEGATED[cmp], value))
-    return _compare(target, cmp, value)
+        return sql_not(_compare(target, _NEGATED[cmp], value, narrow=False))
+    return _compare(target, cmp, value, narrow)
 
 
-def _compare(target: lark.Tree, cmp: str, value) -> ColumnElement[bool]:
+def _compare(target: lark.Tree, cmp: str, value, narrow: bool) -> ColumnElement[bool]:
     if target.data == "nested_attr":
         # children: ["data" token, "." token, key tree, "." token, key tree, ...]
         path = [
@@ -300,7 +300,7 @@ def _compare(target: lark.Tree, cmp: str, value) -> ColumnElement[bool]:
         ]
         if not path:
             raise QueryError("Query a field inside data, e.g. data.src_ip")
-        return _compare_data(path, cmp, value)
+        return _compare_data(path, cmp, value, narrow)
 
     name = cast(lark.Token, target.children[0]).value
     if name == "timestamp":
@@ -388,13 +388,15 @@ def _compare_timestamp(cmp: str, value) -> ColumnElement[bool]:
     return _ORDERING[cmp](Event.timestamp, moment)
 
 
-def _compare_data(path: list[str], cmp: str, value) -> ColumnElement[bool]:
-    # The JSON value itself, as SQLite stores it: a number stays a number and
-    # text stays text (data['x'] would give JSON-quoted text instead).
-    json_path = "$" + "".join('."%s"' % key for key in path)
-    raw = func.json_extract(Event.data, json_path)
-    text = Event.data[path[0] if len(path) == 1 else tuple(path)].as_string()
-    number = func.mini_num(raw)
+def _compare_data(path: list[str], cmp: str, value, narrow: bool) -> ColumnElement[bool]:
+    text = json_value(path, String)
+    number = func.mini_num(json_value(path))
+
+    def equals_number(v):
+        exact = number == v
+        if narrow and len(path) == 1 and path[0] in INDEXED_NUMBERS:
+            return and_(json_number(path) == float(v), exact)  # the first part uses the index
+        return exact
 
     if any(isinstance(v, RelativeTime) for v in _values(value)):
         raise QueryError("Relative times like now-15m only work with `timestamp`")
@@ -418,12 +420,10 @@ def _compare_data(path: list[str], cmp: str, value) -> ColumnElement[bool]:
             terms.append(func.mini_ip_in(text, str(v)) == 1)
         elif _is_number(v):
             # 4625 matches the number 4625 and the text "4625".
-            terms.append(number == v)
+            terms.append(equals_number(v))
         else:
-            # "4625" matches the text "4625" and the number 4625.
-            as_number = _as_number(v)
-            if as_number is None:
-                terms.append(text == v)
-            else:
-                terms.append(or_(text == v, number == as_number))
+            # "4625" matches the text "4625" and the number 4625 (mini_num
+            # reads both as 4625). Other text only matches itself.
+            as_number = mini_num(v)
+            terms.append(text == v if as_number is None else equals_number(as_number))
     return or_(*terms) if terms else false()

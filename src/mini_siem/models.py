@@ -4,8 +4,10 @@
 * Users and login tokens (`User`, `AuthToken`).
 * Detection rules and the alerts they raise (`Rule`, `Alert`, see
   mini_siem.rules), with backtest request and result models.
-* `create_database()` creates missing tables (and sets aside the unused
-  rule/alert tables of earlier versions).
+* The indexes that keep searches and rules fast (`INDEXED_NUMBERS`,
+  `INDEXED_TEXT`).
+* `create_database()` creates missing tables and indexes (and sets aside the
+  unused rule/alert tables of earlier versions).
 """
 
 import re
@@ -14,7 +16,8 @@ from enum import Enum
 from typing import Any
 
 from pydantic import field_validator
-from sqlalchemy import JSON, TIMESTAMP, Column, inspect, text
+from sqlalchemy import JSON, REAL, TIMESTAMP, Column, Index, String, bindparam, cast, func, inspect, text
+from sqlalchemy.schema import CreateIndex
 from sqlmodel import Field, SQLModel, create_engine
 
 # Registers the SQL functions the query parser uses on every SQLite connection.
@@ -25,8 +28,7 @@ _sqlite_file_name = "database.db"
 # Construct the SQLite URL
 _sqlite_url = f"sqlite:///{_sqlite_file_name}"
 
-# Create a database engine with echo mode enabled
-engine = create_engine(_sqlite_url, echo=True)
+engine = create_engine(_sqlite_url)
 
 
 class Severity(str, Enum):
@@ -87,6 +89,63 @@ class Event(SQLModel, table=True):
     timestamp: datetime | None = Field(sa_column=Column(TIMESTAMP))
     source: int = Field(foreign_key="source.id")
     data: dict = Field(sa_column=Column(JSON))
+
+
+# Indexes on events ------------------------------------------------------------
+
+# Fields inside data that get an index, for `=` and `in` searches. Every index
+# makes storing events a little slower, so only list fields that are searched
+# often and narrow things down. INDEXED_NUMBERS are compared with numbers
+# (stored as a number or as text), INDEXED_TEXT with text.
+#
+# Existing databases get new entries at the next start. An index is recognised
+# by its name, so when changing what one contains, also rename it.
+INDEXED_NUMBERS = ("EventID",)
+INDEXED_TEXT = ("IpAddress", "TargetUserName", "client", "host", "src_ip")
+
+
+def json_value(path: list[str], type_=None):
+    """The value at data.<path>, as SQLite stores it: a number stays a number
+    and text stays text.
+
+    The path is written into the SQL (quoted by SQLAlchemy) rather than sent
+    as a parameter: SQLite only uses an index on an expression when the query
+    contains that same expression.
+    """
+    json_path = "$" + "".join('."%s"' % key for key in path)
+    return func.json_extract(
+        Event.data, bindparam(None, json_path, String, literal_execute=True), type_=type_
+    )
+
+
+def json_number(path: list[str]):
+    """The value at data.<path> as SQLite's own idea of a number.
+
+    Only for narrowing down with an index: text that merely starts with a
+    number counts too ("46abc" is 46), and other text is 0. The parser checks
+    the exact value with mini_num as well. The index can't contain mini_num
+    itself, because then the database could only be written or checked by
+    programs that define that function (not sqlite3, or the lab's backup test).
+    """
+    return cast(json_value(path), REAL)
+
+
+def _event_indexes() -> list[Index]:
+    # The timestamp comes second, so a search for one value within a time range
+    # reads only that range. Events without the field are left out of the index.
+    fields = [(name, json_number([name])) for name in INDEXED_NUMBERS]
+    fields += [(name, json_value([name])) for name in INDEXED_TEXT]
+    return [
+        Index("ix_event_timestamp", Event.timestamp),
+        Index("ix_event_source", Event.source, Event.timestamp),
+        *(
+            Index("ix_event_data_" + name, value, Event.timestamp, sqlite_where=value.is_not(None))
+            for name, value in fields
+        ),
+    ]
+
+
+EVENT_INDEXES = _event_indexes()
 
 
 class Source(SQLModel, table=True):
@@ -418,7 +477,11 @@ def _set_aside_old_rule_tables(connection) -> None:
 
 
 def create_database(engine=engine):
-    """Creates the tables that don't exist yet."""
+    """Creates the tables and event indexes that don't exist yet."""
     with engine.begin() as connection:
         _set_aside_old_rule_tables(connection)
     SQLModel.metadata.create_all(engine)
+    # create_all only adds indexes along with a new table.
+    with engine.begin() as connection:
+        for index in EVENT_INDEXES:
+            connection.execute(CreateIndex(index, if_not_exists=True))
