@@ -18,7 +18,7 @@ import ipaddress
 import operator
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from functools import partial
 from typing import cast
 
@@ -27,7 +27,17 @@ from sqlalchemy import ColumnElement, String, false, func, not_ as sql_not, true
 from sqlmodel import and_, or_, select
 from sqlmodel.sql._expression_select_cls import SelectOfScalar
 
-from mini_siem.models import INDEXED_NUMBERS, Event, Source, json_number, json_value, to_utc_naive
+from mini_siem.models import (
+    INDEXED_NUMBERS,
+    Event,
+    Source,
+    duration_seconds,
+    from_epoch,
+    json_number,
+    json_value,
+    to_utc_naive,
+    utcnow,
+)
 from mini_siem.sqlfuncs import mini_num
 from mini_siem.textindex import ids_containing
 
@@ -110,7 +120,7 @@ class RelativeTime:
     ago: timedelta
 
     def resolve(self) -> datetime:
-        return datetime.now(timezone.utc).replace(tzinfo=None) - self.ago
+        return utcnow() - self.ago
 
 
 @dataclass(frozen=True)
@@ -123,9 +133,7 @@ class Network:
         return str(self.network)
 
 
-_UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
-
-_ORDERING = {
+ORDERING = {
     ">": operator.gt,
     "<": operator.lt,
     ">=": operator.ge,
@@ -245,10 +253,8 @@ def _parse_value(value_node: lark.Tree):
     if token.type == "SIGNED_NUMBER":
         return float(token.value) if "." in token.value else int(token.value)
     if token.type == "RELTIME":
-        match = re.fullmatch(r"now(?:\s*-\s*(\d+)\s*([smhdw]))?", token.value)
-        assert match is not None
-        amount, unit = match.groups()
-        return RelativeTime(timedelta(**{_UNITS[unit]: int(amount)}) if amount else timedelta())
+        ago = re.sub(r"\s", "", token.value).removeprefix("now").removeprefix("-")
+        return RelativeTime(timedelta(seconds=duration_seconds(ago)) if ago else timedelta())
     if token.type == "IPV4":
         try:
             if "/" in token.value:
@@ -259,7 +265,7 @@ def _parse_value(value_node: lark.Tree):
     return token.value  # VARIABLE: a bare word, used as text
 
 
-def _is_number(value) -> bool:
+def is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
@@ -297,15 +303,7 @@ def _handle_filter(filter: lark.Tree, narrow: bool = True, text_index: bool = Tr
 
 def _compare(target: lark.Tree, cmp: str, value, narrow: bool, text_index: bool = True) -> ColumnElement[bool]:
     if target.data == "nested_attr":
-        # children: ["data" token, "." token, key tree, "." token, key tree, ...]
-        path = [
-            cast(lark.Token, part.children[0]).value
-            for part in target.children
-            if isinstance(part, lark.Tree) and part.data == "key"
-        ]
-        if not path:
-            raise QueryError("Query a field inside data, e.g. data.src_ip")
-        return _compare_data(path, cmp, value, narrow, text_index)
+        return _compare_data(data_path(target), cmp, value, narrow, text_index)
 
     name = cast(lark.Token, target.children[0]).value
     if name == "timestamp":
@@ -315,7 +313,20 @@ def _compare(target: lark.Tree, cmp: str, value, narrow: bool, text_index: bool 
     return _compare_plain(Event.id, "id", cmp, value)
 
 
-def _values(value) -> list:
+def data_path(node: lark.Tree) -> list[str]:
+    """The keys of a `data.a.b` field node: ["a", "b"]."""
+    # children: ["data" token, "." token, key tree, "." token, key tree, ...]
+    path = [
+        cast(lark.Token, part.children[0]).value
+        for part in node.children
+        if isinstance(part, lark.Tree) and part.data == "key"
+    ]
+    if not path:
+        raise QueryError("Use a field inside data, e.g. data.src_ip")
+    return path
+
+
+def as_list(value) -> list:
     return value if isinstance(value, list) else [value]
 
 
@@ -333,8 +344,8 @@ def _text_match(column, cmp: str, text) -> ColumnElement[bool]:
 
 def _compare_plain(column, name: str, cmp: str, value) -> ColumnElement[bool]:
     """id (and source ids): numbers only."""
-    for v in _values(value):
-        if not _is_number(v):
+    for v in as_list(value):
+        if not is_number(v):
             raise QueryError("`%s` is compared with numbers, not %s" % (name, _describe(v)))
     if cmp in _TEXT_MATCH:
         raise QueryError("`%s` can't be used with `%s`" % (cmp, name))
@@ -342,18 +353,18 @@ def _compare_plain(column, name: str, cmp: str, value) -> ColumnElement[bool]:
         return column.in_(value)
     if cmp == "=":
         return column == value
-    return _ORDERING[cmp](column, value)
+    return ORDERING[cmp](column, value)
 
 
 def _compare_source(cmp: str, value) -> ColumnElement[bool]:
     """source = 3 compares the id; source = "lab-win-security" (or any text
     operator) compares the source's name."""
-    values = _values(value)
-    if all(_is_number(v) for v in values):
+    values = as_list(value)
+    if all(is_number(v) for v in values):
         return _compare_plain(Event.source, "source", cmp, value)
     if not all(isinstance(v, str) for v in values):
         raise QueryError("Compare `source` with ids or with names, not both")
-    if cmp in _ORDERING:
+    if cmp in ORDERING:
         raise QueryError("Source names can't be compared with `%s`" % cmp)
     if cmp in _TEXT_MATCH:
         names = _text_match(Source.name, cmp, value)
@@ -369,8 +380,8 @@ def _timestamp_value(value) -> datetime:
     or without an offset), Unix epoch seconds, or now / now-<n><unit>."""
     if isinstance(value, RelativeTime):
         return value.resolve()
-    if _is_number(value):
-        return datetime.fromtimestamp(value, tz=timezone.utc).replace(tzinfo=None)
+    if is_number(value):
+        return from_epoch(value)
     if isinstance(value, str):
         try:
             # Stored timestamps are UTC, so an offset in the query is converted too.
@@ -386,11 +397,11 @@ def _compare_timestamp(cmp: str, value) -> ColumnElement[bool]:
     if cmp in _TEXT_MATCH:
         raise QueryError("`%s` can't be used with `timestamp`" % cmp)
     if cmp == "in":
-        return Event.timestamp.in_([_timestamp_value(v) for v in _values(value)])
+        return Event.timestamp.in_([_timestamp_value(v) for v in as_list(value)])
     moment = _timestamp_value(value)
     if cmp == "=":
         return Event.timestamp == moment
-    return _ORDERING[cmp](Event.timestamp, moment)
+    return ORDERING[cmp](Event.timestamp, moment)
 
 
 def _may_be_in(text, network: ipaddress.IPv4Network) -> ColumnElement[bool]:
@@ -421,7 +432,7 @@ def _compare_data(
             return and_(json_number(path) == float(v), exact)  # the first part uses the index
         return exact
 
-    if any(isinstance(v, RelativeTime) for v in _values(value)):
+    if any(isinstance(v, RelativeTime) for v in as_list(value)):
         raise QueryError("Relative times like now-15m only work with `timestamp`")
 
     if cmp in _TEXT_MATCH:
@@ -429,22 +440,22 @@ def _compare_data(
         found = ids_containing(path[0], value) if narrow and text_index and len(path) == 1 else None
         return exact if found is None else and_(Event.id.in_(found), exact)
 
-    if cmp in _ORDERING:
+    if cmp in ORDERING:
         if isinstance(value, Network):
             raise QueryError("Use `in` (or `=`) with an IP network, not `%s`" % cmp)
-        if _is_number(value):
+        if is_number(value):
             # Numeric order, also for numbers stored as text ("4625").
             # Text that isn't a number never matches.
-            return _ORDERING[cmp](number, value)
-        return _ORDERING[cmp](text, value)  # text order
+            return ORDERING[cmp](number, value)
+        return ORDERING[cmp](text, value)  # text order
 
     # = and in: match if any of the values matches.
     terms = []
-    for v in _values(value):
+    for v in as_list(value):
         if isinstance(v, Network):
             exact = func.mini_ip_in(text, str(v)) == 1
             terms.append(and_(_may_be_in(text, v.network), exact) if narrow else exact)
-        elif _is_number(v):
+        elif is_number(v):
             # 4625 matches the number 4625 and the text "4625".
             terms.append(equals_number(v))
         else:

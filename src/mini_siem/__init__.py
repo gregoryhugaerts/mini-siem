@@ -2,13 +2,12 @@ import asyncio
 import contextlib
 from contextlib import asynccontextmanager
 
-import lark
 from fastapi import Depends, FastAPI, HTTPException
 from sqlmodel import Session, select
 
 from mini_siem import auth
 from mini_siem.auth import current_user
-from mini_siem.db import get_session
+from mini_siem.db import get_or_404, get_session, save
 from mini_siem.models import (
     Event,
     EventCreate,
@@ -22,7 +21,8 @@ from mini_siem.models import (
 )
 from mini_siem.paging import Cursor, Limit, Offset, paginate
 from mini_siem import rules_api, scheduler, stats
-from mini_siem.parser import QueryError, compile_query
+from mini_siem.parser import compile_query
+from mini_siem.rules_api import query_errors
 from mini_siem.security import require_api_key
 
 
@@ -59,11 +59,7 @@ USER_REQUIRED = [Depends(current_user)]
     status_code=201,
 )
 def add_source(source: SourceCreate, session: Session = Depends(get_session)):
-    db_source = Source.model_validate(source)
-    session.add(db_source)
-    session.commit()
-    session.refresh(db_source)
-    return db_source
+    return save(session, Source.model_validate(source))
 
 
 @app.get(
@@ -75,8 +71,7 @@ def add_source(source: SourceCreate, session: Session = Depends(get_session)):
     response_model=list[Source],
 )
 def get_sources(session: Session = Depends(get_session)):
-    sources = session.exec(select(Source)).all()
-    return sources
+    return session.exec(select(Source)).all()
 
 
 @app.get(
@@ -88,10 +83,7 @@ def get_sources(session: Session = Depends(get_session)):
     response_model=Source,
 )
 def get_source(source_id: int, session: Session = Depends(get_session)):
-    source = session.get(Source, source_id)
-    if source is None:
-        raise HTTPException(status_code=404, detail="Source not found")
-    return source
+    return get_or_404(session, Source, source_id)
 
 
 @app.patch(
@@ -107,15 +99,9 @@ def update_source(
     source: SourceUpdate,
     session: Session = Depends(get_session),
 ):
-    db_source = session.get(Source, source_id)
-    if db_source is None:
-        raise HTTPException(status_code=404, detail="Source not found")
-    source_data = source.model_dump(exclude_unset=True)
-    db_source.sqlmodel_update(source_data)
-    session.add(db_source)
-    session.commit()
-    session.refresh(db_source)
-    return db_source
+    db_source = get_or_404(session, Source, source_id)
+    db_source.sqlmodel_update(source.model_dump(exclude_unset=True))
+    return save(session, db_source)
 
 
 @app.post(
@@ -180,16 +166,9 @@ def search_events(
     cursor: str | None = Cursor,
     session: Session = Depends(get_session),
 ):
-    try:
+    with query_errors(query):
         compiled = compile_query(query)
         plan = stats.build(compiled) if compiled.is_stats else None
-    except lark.exceptions.UnexpectedInput as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid query at column {exc.column}: {query!r}",
-        ) from exc
-    except QueryError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if plan is None:
         return paginate(session, compiled.events(), limit, offset, cursor)
     if cursor is not None:
@@ -208,10 +187,7 @@ def search_events(
     responses={404: {"description": "Event not found"}},
 )
 def get_event(event_id: int, session: Session = Depends(get_session)):
-    event = session.get(Event, event_id)
-    if event is None:
-        raise HTTPException(status_code=404, detail="Event not found")
-    return event
+    return get_or_404(session, Event, event_id)
 
 
 def main():

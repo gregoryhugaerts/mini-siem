@@ -25,6 +25,7 @@ from sqlalchemy import Integer, and_, cast as sql_cast
 from sqlmodel import Session, func, select
 
 from mini_siem import stats
+from mini_siem.db import count_rows
 from mini_siem.models import (
     Alert,
     BacktestAlert,
@@ -32,16 +33,14 @@ from mini_siem.models import (
     Event,
     Rule,
     duration_seconds,
+    from_epoch,
+    utcnow,
 )
 from mini_siem.parser import CompiledQuery, QueryError, compile_query
 
 MAX_ROWS_PER_RUN = 200  # stats rows (alerts) one run may raise
 MAX_BACKTEST_RUNS = 2000
 BACKTEST_SAMPLE = 20
-
-
-def utcnow() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 @dataclass
@@ -65,10 +64,6 @@ def check(query: str) -> CompiledQuery:
 
 def _window_seconds(interval: str, window: str | None) -> int:
     return duration_seconds(window or interval)
-
-
-def _iso(moment: datetime) -> str:
-    return '"%s"' % moment.isoformat()
 
 
 # Filter rules -----------------------------------------------------------------
@@ -101,7 +96,7 @@ def _in_window(compiled: CompiledQuery, start: datetime, end: datetime) -> Compi
     """The query restricted to timestamps in [start, end)."""
     window = and_(Event.timestamp >= start, Event.timestamp < end)
     where = window if compiled.where is None else and_(compiled.where, window)
-    text = _with_filter(compiled.filter_text, "timestamp >= %s and timestamp < %s" % (_iso(start), _iso(end)))
+    text = _with_filter(compiled.filter_text, stats.time_range_text(start, end))
     return CompiledQuery(where, text, compiled.stages)
 
 
@@ -121,12 +116,7 @@ def _stats_found(session: Session, compiled: CompiledQuery, start: datetime, end
     for row, query in zip(page.rows, page.row_queries):
         groups = {c.name: row[c.name] for c in plan.groups}
         key = json.dumps(groups, default=_format, sort_keys=True)
-        if query is not None:
-            count = session.exec(
-                select(func.count()).select_from(compile_query(query, text_index=False).events().subquery())
-            ).one()
-        else:
-            count = 0
+        count = 0 if query is None else count_rows(session, compile_query(query, text_index=False).events())
         summary = ", ".join("%s = %s" % (name, _format(value)) for name, value in row.items())
         stored = json.loads(json.dumps(row, default=lambda v: v.isoformat() if isinstance(v, datetime) else str(v)))
         found.append(Found(summary, count, query, key, stored))
@@ -158,7 +148,7 @@ def run_rule(session: Session, rule: Rule, now: datetime | None = None) -> list[
                 recent.add(found.key)
                 alerts.append(_alert(rule, found, now, start, now))
         else:
-            newest = session.exec(select(func.max(Event.id))).one() or 0
+            newest = newest_event_id(session)
             if newest > rule.last_event_id:
                 count, first_id, last_id = _filter_matches(
                     session, compiled, Event.id > rule.last_event_id, Event.id <= newest
@@ -287,10 +277,9 @@ def _backtest_filter(session, compiled, since, until, step, runs) -> BacktestRes
     rows = session.exec(statement.group_by(bucket).order_by(bucket)).all()
     first = []
     for start_epoch, count, _, _ in rows[:BACKTEST_SAMPLE]:
-        start = datetime.fromtimestamp(start_epoch, tz=timezone.utc).replace(tzinfo=None)
+        start = from_epoch(start_epoch)
         end = start + timedelta(seconds=step)
-        extra = "timestamp >= %s and timestamp < %s" % (_iso(start), _iso(end))
-        found = _filter_found(compiled, count, extra)
+        found = _filter_found(compiled, count, stats.time_range_text(start, end))
         first.append(BacktestAlert(at=end, summary=found.summary, count=count, query=found.query))
     return BacktestResult(
         since=since, until=until, runs=runs, alerts=len(rows), events=sum(r[1] for r in rows), first=first

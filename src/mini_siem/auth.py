@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, Securi
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlmodel import Session, col, delete, select
 
-from mini_siem.db import get_session
+from mini_siem.db import get_session, save
 from mini_siem.models import AuthToken, LoginRequest, LoginResponse, User, UserPublic
 from mini_siem.ratelimit import LoginRateLimiter
 from mini_siem.security import DUMMY_HASH, verify_password
@@ -52,15 +52,8 @@ def hash_token(token: str) -> str:
 def issue_token(session: Session, user: User) -> tuple[str, AuthToken]:
     """Creates a new login token for the user; returns (token, stored row)."""
     token = secrets.token_urlsafe(32)
-    row = AuthToken(
-        user_id=user.id,
-        token_hash=hash_token(token),
-        expires_at=_now() + TOKEN_LIFETIME,
-    )
-    session.add(row)
-    session.commit()
-    session.refresh(row)
-    return token, row
+    row = AuthToken(user_id=user.id, token_hash=hash_token(token), expires_at=_now() + TOKEN_LIFETIME)
+    return token, save(session, row)
 
 
 def revoke_tokens(session: Session, user_id: int) -> None:

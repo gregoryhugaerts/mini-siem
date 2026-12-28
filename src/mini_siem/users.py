@@ -17,6 +17,7 @@ import sys
 from sqlmodel import Session, select
 
 from mini_siem.auth import revoke_tokens
+from mini_siem.db import save
 from mini_siem.models import User, create_database, engine
 from mini_siem.security import hash_password
 
@@ -51,11 +52,7 @@ def create(session: Session, username: str, password: str) -> User:
         raise UserError("Username can't be empty.")
     if session.exec(select(User).where(User.username == username)).first():
         raise UserError(f"A user named {username!r} already exists.")
-    user = User(username=username, password_hash=hash_password(password))
-    session.add(user)
-    session.commit()
-    session.refresh(user)
-    return user
+    return save(session, User(username=username, password_hash=hash_password(password)))
 
 
 def set_password(session: Session, username: str, password: str) -> None:

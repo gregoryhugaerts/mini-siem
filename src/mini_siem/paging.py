@@ -23,9 +23,10 @@ from fastapi import HTTPException, Query
 from sqlalchemy import ColumnElement
 from sqlalchemy.sql.expression import UnaryExpression
 from sqlalchemy.sql.operators import custom_op
-from sqlmodel import Session, and_, func, or_, select
+from sqlmodel import Session, and_, or_
 from sqlmodel.sql._expression_select_cls import SelectOfScalar
 
+from mini_siem.db import count_rows
 from mini_siem.models import Event, EventPage
 
 MAX_PAGE_SIZE = 1000
@@ -85,7 +86,7 @@ def paginate(
     """Runs an event query one page at a time, newest events first."""
     if cursor is not None and offset:
         raise HTTPException(status_code=400, detail="Use either cursor or offset, not both.")
-    total = session.exec(select(func.count()).select_from(statement.subquery())).one()
+    total = count_rows(session, statement)
 
     page = statement
     if cursor is not None:

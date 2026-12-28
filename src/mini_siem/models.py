@@ -58,6 +58,16 @@ def to_utc_naive(value: datetime) -> datetime:
     return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+def utcnow() -> datetime:
+    """The current time in UTC, without timezone info (like stored times)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def from_epoch(seconds: float) -> datetime:
+    """Unix epoch seconds as a UTC datetime without timezone info."""
+    return datetime.fromtimestamp(seconds, tz=timezone.utc).replace(tzinfo=None)
+
+
 class EventCreate(SQLModel):
     """Request body for one event.
 

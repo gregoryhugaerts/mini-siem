@@ -1,12 +1,14 @@
 """HTTP API for rules and alerts. Everything here needs a logged-in user."""
 
+from contextlib import contextmanager
+
 import lark
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlmodel import Session, delete, func, select
 
 from mini_siem import rules
 from mini_siem.auth import current_user
-from mini_siem.db import get_session
+from mini_siem.db import count_rows, get_or_404, get_session, save
 from mini_siem.models import (
     Alert,
     AlertPage,
@@ -26,21 +28,21 @@ from mini_siem.parser import QueryError
 router = APIRouter(dependencies=[Depends(current_user)])
 
 
-def _check_query(query: str) -> None:
-    """400 with the parser's message if the query can't be used."""
+@contextmanager
+def query_errors(query: str):
+    """Turns syntax errors and QueryError inside the block into a 400."""
     try:
-        rules.check(query)
+        yield
     except lark.exceptions.UnexpectedInput as exc:
         raise HTTPException(status_code=400, detail=f"Invalid query at column {exc.column}: {query!r}") from exc
     except QueryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _get_rule(session: Session, rule_id: int) -> Rule:
-    rule = session.get(Rule, rule_id)
-    if rule is None:
-        raise HTTPException(status_code=404, detail="Rule not found")
-    return rule
+def _check_query(query: str) -> None:
+    """400 with the parser's message if the query can't be used."""
+    with query_errors(query):
+        rules.check(query)
 
 
 def _public(session: Session, rule: Rule) -> RulePublic:
@@ -83,10 +85,7 @@ def create_rule(
     rule = Rule.model_validate(
         body, update={"created_by": user.username, "last_event_id": rules.newest_event_id(session)}
     )
-    session.add(rule)
-    session.commit()
-    session.refresh(rule)
-    return _public(session, rule)
+    return _public(session, save(session, rule))
 
 
 @router.post(
@@ -102,24 +101,21 @@ def create_rule(
     responses={400: {"description": "The query is invalid or the range too long"}},
 )
 def backtest_rule(body: BacktestRequest, session: Session = Depends(get_session)):
-    _check_query(body.query)
-    try:
+    with query_errors(body.query):
         return rules.backtest(session, body.query, body.interval, body.window, body.since, body.until)
-    except QueryError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/rules/{rule_id}", tags=["rule"], summary="Get a rule", response_model=RulePublic,
             responses={404: {"description": "Rule not found"}})
 def get_rule(rule_id: int, session: Session = Depends(get_session)):
-    return _public(session, _get_rule(session, rule_id))
+    return _public(session, get_or_404(session, Rule, rule_id))
 
 
 @router.patch("/rules/{rule_id}", tags=["rule"], summary="Change a rule", response_model=RulePublic,
               responses={400: {"description": "The query is invalid"}, 404: {"description": "Rule not found"},
                          409: {"description": "The name is taken"}})
 def update_rule(rule_id: int, body: RuleUpdate, session: Session = Depends(get_session)):
-    rule = _get_rule(session, rule_id)
+    rule = get_or_404(session, Rule, rule_id)
     changes = body.model_dump(exclude_unset=True)
     if changes.get("query") is not None:
         _check_query(changes["query"])
@@ -131,16 +127,13 @@ def update_rule(rule_id: int, body: RuleUpdate, session: Session = Depends(get_s
         setattr(rule, field, value)
     if "query" in changes or "enabled" in changes:
         rule.last_error = None
-    session.add(rule)
-    session.commit()
-    session.refresh(rule)
-    return _public(session, rule)
+    return _public(session, save(session, rule))
 
 
 @router.delete("/rules/{rule_id}", tags=["rule"], summary="Delete a rule and its alerts", status_code=204,
                responses={404: {"description": "Rule not found"}})
 def delete_rule(rule_id: int, session: Session = Depends(get_session)):
-    rule = _get_rule(session, rule_id)
+    rule = get_or_404(session, Rule, rule_id)
     session.exec(delete(Alert).where(Alert.rule_id == rule.id))
     session.delete(rule)
     session.commit()
@@ -151,7 +144,7 @@ def delete_rule(rule_id: int, session: Session = Depends(get_session)):
              description="Runs the rule once, as the scheduler would, and returns the alerts it raised.",
              response_model=list[Alert], responses={404: {"description": "Rule not found"}})
 def run_rule_now(rule_id: int, session: Session = Depends(get_session)):
-    rule = _get_rule(session, rule_id)
+    rule = get_or_404(session, Rule, rule_id)
     alerts = rules.run_rule(session, rule)
     if rule.last_error:
         raise HTTPException(status_code=400, detail=rule.last_error)
@@ -177,7 +170,7 @@ def list_alerts(
         statement = statement.where(Alert.rule_id == rule_id)
     if severity:
         statement = statement.where(Alert.severity.in_(severity))
-    total = session.exec(select(func.count()).select_from(statement.subquery())).one()
+    total = count_rows(session, statement)
     items = session.exec(
         statement.order_by(Alert.created_at.desc(), Alert.id.desc()).limit(limit).offset(offset)
     ).all()
@@ -187,10 +180,7 @@ def list_alerts(
 @router.get("/alerts/{alert_id}", tags=["alert"], summary="Get an alert", response_model=Alert,
             responses={404: {"description": "Alert not found"}})
 def get_alert(alert_id: int, session: Session = Depends(get_session)):
-    alert = session.get(Alert, alert_id)
-    if alert is None:
-        raise HTTPException(status_code=404, detail="Alert not found")
-    return alert
+    return get_or_404(session, Alert, alert_id)
 
 
 @router.patch("/alerts/{alert_id}", tags=["alert"], summary="Acknowledge, close or reopen an alert",
@@ -201,15 +191,10 @@ def update_alert(
     session: Session = Depends(get_session),
     user: User = Depends(current_user),
 ):
-    alert = session.get(Alert, alert_id)
-    if alert is None:
-        raise HTTPException(status_code=404, detail="Alert not found")
+    alert = get_or_404(session, Alert, alert_id)
     alert.status = body.status
     if body.note is not None:
         alert.note = body.note
     alert.updated_at = rules.utcnow()
     alert.updated_by = user.username
-    session.add(alert)
-    session.commit()
-    session.refresh(alert)
-    return alert
+    return save(session, alert)

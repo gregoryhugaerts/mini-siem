@@ -19,26 +19,20 @@ the events counted in that row.
 """
 
 import math
+import operator
 from dataclasses import dataclass, field as dc_field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, cast
 
 import lark
 from sqlalchemy import ColumnElement, Integer, cast as sql_cast, false, func, or_
 from sqlmodel import Session, select
 
-from mini_siem.models import Event, StatsPage
-from mini_siem.parser import CompiledQuery, QueryError, eval_bool, parse_value
+from mini_siem.db import count_rows
+from mini_siem.models import Event, StatsPage, duration_seconds, from_epoch, json_value
+from mini_siem.parser import ORDERING, CompiledQuery, QueryError, as_list, data_path, eval_bool, is_number, parse_value
 
-_DURATION_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
-_ORDERING = {
-    "=": lambda a, b: a == b,
-    "!=": lambda a, b: a != b,
-    ">": lambda a, b: a > b,
-    "<": lambda a, b: a < b,
-    ">=": lambda a, b: a >= b,
-    "<=": lambda a, b: a <= b,
-}
+_ORDERING = {"=": operator.eq, "!=": operator.ne, **ORDERING}
 MAX_GROUP_FIELDS = 5
 
 
@@ -69,11 +63,8 @@ def _children(node: lark.Tree) -> list:
 def _field(node: lark.Tree) -> tuple[str, Any, bool]:
     """(name as written, SQL expression, is a data.* value) for a field node."""
     if node.data == "nested_attr":
-        path = [cast(lark.Token, k.children[0]).value for k in _children(node) if k.data == "key"]
-        if not path:
-            raise QueryError("Use a field inside data, e.g. data.src_ip")
-        json_path = "$" + "".join('."%s"' % key for key in path)
-        return "data." + ".".join(path), func.json_extract(Event.data, json_path), True
+        path = data_path(node)
+        return "data." + ".".join(path), json_value(path), True
     name = cast(lark.Token, node.children[0]).value
     return name, getattr(Event, name), False
 
@@ -123,7 +114,7 @@ def build(query: CompiledQuery) -> StatsPlan:
     tokens = [c for c in stats.children if isinstance(c, lark.Token)]
     duration = next((t for t in tokens if t.type == "DURATION"), None)
     if duration is not None:
-        span_seconds = int(duration.value[:-1]) * _DURATION_SECONDS[duration.value[-1]]
+        span_seconds = duration_seconds(duration.value)
         if span_seconds <= 0:
             raise QueryError("`span` must be longer than 0")
         epoch = sql_cast(func.strftime("%s", Event.timestamp), Integer)
@@ -193,15 +184,14 @@ def _having(node: lark.Tree, by_name: dict[str, Column]) -> ColumnElement[bool]:
     column = _column(colref, by_name)
     cmp = cast(lark.Token, cmp_node.children[0]).value
     value = parse_value(value_node)
-    values = value if isinstance(value, list) else [value]
-    if not all(isinstance(v, (int, float, str)) and not isinstance(v, bool) for v in values):
+    values = as_list(value)
+    if not all(is_number(v) or isinstance(v, str) for v in values):
         raise QueryError("`| where` compares with numbers or text")
     if column.kind == "time":
         raise QueryError("Filter on `timestamp` before `| stats` instead")
 
     def side(v):
-        is_number = isinstance(v, (int, float))
-        return func.mini_num(column.expr) if column.json and is_number else column.expr
+        return func.mini_num(column.expr) if column.json and is_number(v) else column.expr
 
     if cmp == "in":
         if not isinstance(value, list):
@@ -219,9 +209,7 @@ def _having(node: lark.Tree, by_name: dict[str, Column]) -> ColumnElement[bool]:
 
 
 def _bucket_time(epoch) -> datetime | None:
-    if epoch is None:
-        return None
-    return datetime.fromtimestamp(int(epoch), tz=timezone.utc).replace(tzinfo=None)
+    return None if epoch is None else from_epoch(int(epoch))
 
 
 def _literal(value) -> str:
@@ -233,6 +221,11 @@ def _literal(value) -> str:
         return '"%s"' % value.isoformat()
     text = str(value).replace("\\", "\\\\").replace('"', '\\"')
     return '"%s"' % text
+
+
+def time_range_text(start: datetime, end: datetime) -> str:
+    """A query filter for timestamps in [start, end)."""
+    return "timestamp >= %s and timestamp < %s" % (_literal(start), _literal(end))
 
 
 def _drilldown(plan: StatsPlan, row: dict) -> str | None:
@@ -247,14 +240,14 @@ def _drilldown(plan: StatsPlan, row: dict) -> str | None:
             return None
         if column.kind == "time":
             end = value + timedelta(seconds=cast(int, plan.span_seconds))
-            parts.append('timestamp >= %s and timestamp < %s' % (_literal(value), _literal(end)))
+            parts.append(time_range_text(value, end))
         else:
             parts.append("%s = %s" % (column.name, _literal(value)))
     return " and ".join(parts) if parts else ""
 
 
 def run(session: Session, plan: StatsPlan, limit: int, offset: int) -> StatsPage:
-    total = session.exec(select(func.count()).select_from(plan.statement.subquery())).one()
+    total = count_rows(session, plan.statement)
     rows = []
     queries = []
     for raw in session.exec(plan.statement.limit(limit).offset(offset)).all():
